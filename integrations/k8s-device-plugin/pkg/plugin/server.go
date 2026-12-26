@@ -24,42 +24,69 @@ const (
 	DefaultKubeletSocket = "/var/lib/kubelet/device-plugins/kubelet.sock"
 )
 
-// Server implements the Kubernetes Kubelet Device Plugin v1beta1 gRPC service
-// alongside open-vgpu's production node runtime surface:
-//   1. Kubelet Device Plugin v1beta1 gRPC registration & allocation
-//   2. Atomic CDI v0.6.0 spec generation (/etc/cdi/open-vgpu.json)
-//   3. Per-GPU health isolation (marking a single failed GPU unhealthy without taking down sibling GPUs)
-//   4. Optional Unix-domain HTTP/JSON API + Prometheus /metrics endpoint
+// Server exposes open-vgpu's production node runtime surface:
+//   1. Kubelet Device Plugin v1beta1 gRPC registration & allocation (also via KubeletPlugin)
+//   2. Atomic CDI v0.6.0 spec generation (/etc/cdi/open-vgpu.json) for containerd/Docker/K8s DRA
+//   3. Per-GPU health isolation (marking a single failed GPU unhealthy without crashing the node plugin)
+//   4. Unix-domain socket HTTP/JSON API, MutatingAdmissionWebhook, DRA ResourceSlice, WebUI, and Prometheus /metrics
 type Server struct {
 	pluginapi.UnimplementedDevicePluginServer
-	mu        sync.RWMutex
-	allocator *Allocator
-	health    map[int]bool // physical GPU index -> healthy
-	denials   uint64
+	mu      sync.RWMutex
+	alloc   *Allocator
+	sched   *Scheduler
+	health  map[int]bool // physical GPU index -> healthy
+	denials uint64
+	changed chan struct{} // closed and replaced whenever a GPU changes health
 }
 
-// NewServer constructs a Kubelet Device Plugin server backed by allocator with
-// thread-safe per-GPU health and telemetry state.
-func NewServer(allocator *Allocator) *Server {
+// NewServer wraps an Allocator with thread-safe live health, arbitrary-MB/compute scheduler, DRA & WebUI state.
+func NewServer(alloc *Allocator) *Server {
 	h := map[int]bool{}
-	for _, d := range allocator.Devices() {
+	for _, d := range alloc.Devices() {
 		h[d.PhysicalIndex] = true
 	}
-	return &Server{allocator: allocator, health: h}
+	cfg := alloc.Config()
+	sched, _ := NewScheduler(alloc.PhysicalGPUs(), cfg.ReserveHeadroomMB, cfg.HostShimPath)
+	return &Server{alloc: alloc, sched: sched, health: h, changed: make(chan struct{})}
+}
+
+// Scheduler returns the server's topology-aware arbitrary-MB/compute-% and gang scheduler.
+func (s *Server) Scheduler() *Scheduler {
+	return s.sched
+}
+
+func (s *Server) bumpDenials() {
+	s.mu.Lock()
+	s.denials++
+	s.mu.Unlock()
 }
 
 // SetGPUHealth marks a single physical GPU healthy or unhealthy without taking down sibling GPUs.
 func (s *Server) SetGPUHealth(gpuIndex int, healthy bool) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.health[gpuIndex] = healthy
+	if old, exists := s.health[gpuIndex]; !exists || old != healthy {
+		s.health[gpuIndex] = healthy
+		close(s.changed)
+		s.changed = make(chan struct{})
+	}
+	s.mu.Unlock()
+	if s.sched != nil {
+		s.sched.SetGPUHealth(gpuIndex, healthy)
+	}
+}
+
+// healthChanged returns a channel that is closed on the next GPU health change.
+func (s *Server) healthChanged() <-chan struct{} {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.changed
 }
 
 // SnapshotDevices returns every virtual slice with live per-GPU health applied.
 func (s *Server) SnapshotDevices() []VirtualDevice {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	base := s.allocator.Devices()
+	base := s.alloc.Devices()
 	for i := range base {
 		if ok, exists := s.health[base[i].PhysicalIndex]; exists {
 			base[i].Healthy = ok
@@ -78,7 +105,7 @@ func (s *Server) AllocateSafe(deviceIDs []string) (AllocationSpec, error) {
 	s.mu.RUnlock()
 
 	byID := map[string]VirtualDevice{}
-	for _, d := range s.allocator.Devices() {
+	for _, d := range s.alloc.Devices() {
 		byID[d.ID] = d
 	}
 	for _, id := range deviceIDs {
@@ -92,16 +119,17 @@ func (s *Server) AllocateSafe(deviceIDs []string) (AllocationSpec, error) {
 			}
 		}
 	}
-	spec, err := s.allocator.Allocate(deviceIDs)
+	spec, err := s.alloc.Allocate(deviceIDs)
 	if err != nil {
 		s.mu.Lock()
 		s.denials++
 		s.mu.Unlock()
 		return AllocationSpec{}, err
 	}
-	// Add HAMi-core drop-in env compatibility alongside native VGPU_* vars.
-	if v, ok := spec.Env["VGPU_MEM_LIMIT_MB"]; ok && v != "" {
-		spec.Env["CUDA_DEVICE_MEMORY_LIMIT"] = v + "m"
+	// Add HAMi-core global drop-in env compatibility on single-GPU allocations;
+	// multi-GPU allocations already set exact per-ordinal CUDA_DEVICE_MEMORY_LIMIT_<0..k-1>.
+	if singleLim := spec.Env["VGPU_MEM_LIMIT_MB"]; singleLim != "" {
+		spec.Env["CUDA_DEVICE_MEMORY_LIMIT"] = singleLim + "m"
 	}
 	return spec, nil
 }
@@ -287,6 +315,26 @@ func (s *Server) Handler() http.Handler {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(spec)
+	})
+	mux.HandleFunc("/mutate-pods", s.HandleMutatePod)
+	mux.HandleFunc("/v1/dra/resource-slice", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"deviceClass":   BuildDRADeviceClass(),
+			"resourceSlice": s.BuildDRAResourceSlice(r.URL.Query().Get("node")),
+		})
+	})
+	mux.HandleFunc("/v1/summary", func(w http.ResponseWriter, _ *http.Request) {
+		gpus, pods := s.sched.Summary()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"gpus": gpus,
+			"pods": pods,
+		})
+	})
+	mux.HandleFunc("/ui", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(s.RenderDashboardHTML()))
 	})
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
 		devs := s.SnapshotDevices()

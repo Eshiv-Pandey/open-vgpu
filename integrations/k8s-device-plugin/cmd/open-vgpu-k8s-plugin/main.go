@@ -1,8 +1,8 @@
 // Command open-vgpu-k8s-plugin discovers NVIDIA GPUs on a Kubernetes node,
 // runs the Kubelet Device Plugin v1beta1 gRPC daemon advertising `open-vgpu.ai/gpu`,
 // optionally syncs CDI v0.6.0 specs (/etc/cdi/open-vgpu.json), isolates single-GPU
-// failures without crashing the node, and optionally serves Prometheus /metrics
-// and Unix-socket HTTP/JSON allocation RPCs.
+// failures without crashing the node, and serves Prometheus /metrics, WebUI,
+// MutatingAdmissionWebhook, and Unix-socket HTTP/JSON allocation RPCs.
 package main
 
 import (
@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -70,9 +71,13 @@ func main() {
 	pluginsDir := flag.String("plugins-dir", plugin.DefaultPluginsHostDir, "optional host directory of nodus_ext_v1 plugins bind-mounted read-only into pods when present")
 	socketPath := flag.String("socket", plugin.DefaultPluginSocket, "device plugin Unix domain socket path")
 	kubeletSocket := flag.String("kubelet-socket", plugin.DefaultKubeletSocket, "kubelet registration Unix domain socket path")
+	kubeletDir := flag.String("kubelet-dir", "", "kubelet device-plugin directory to register in via KubeletPlugin, normally /var/lib/kubelet/device-plugins")
 	cdiOut := flag.String("cdi-path", "", "optional CDI v0.6.0 output path (e.g. /etc/cdi/open-vgpu.json; empty disables)")
 	apiSockPath := flag.String("api-socket", "", "optional HTTP/JSON Unix socket path for /v1/allocate & /v1/devices")
-	metricsAddr := flag.String("metrics-addr", "", "optional Prometheus HTTP bind address (e.g. :9402)")
+	metricsAddr := flag.String("metrics-addr", "", "optional Prometheus & WebUI HTTP bind address (e.g. :9402)")
+	webhookAddr := flag.String("webhook-addr", "", "optional MutatingAdmissionWebhook HTTPS bind address (e.g. :9443)")
+	tlsCert := flag.String("tls-cert", "", "TLS certificate path for -webhook-addr")
+	tlsKey := flag.String("tls-key", "", "TLS private key path for -webhook-addr")
 	printInventory := flag.Bool("print-inventory", false, "print discovered virtual device JSON once and exit (diagnostic mode)")
 	stageFrom := flag.String("stage-libs-from", "", "initContainer mode: atomically copy .so files and symlinks from this directory")
 	stageTo := flag.String("stage-libs-to", "", "initContainer mode: destination host directory (e.g. /opt/open-vgpu/lib)")
@@ -88,6 +93,24 @@ func main() {
 			os.Exit(1)
 		}
 		return
+	}
+
+	if *kubeletDir != "" && *apiSockPath != "" &&
+		filepath.Clean(*apiSockPath) == filepath.Join(*kubeletDir, plugin.KubeletSocketName) {
+		fmt.Fprintln(os.Stderr, "open-vgpu-k8s-plugin: -api-socket is the path used for the kubelet gRPC API, choose another one")
+		os.Exit(1)
+	}
+
+	// Without the active shim/interposer library, LD_PRELOAD is silently ignored and containers run uncapped.
+	if !*printInventory {
+		activeLib := *shimPath
+		if *useInterpose {
+			activeLib = *interposePath
+		}
+		if _, err := os.Stat(activeLib); err != nil {
+			fmt.Fprintln(os.Stderr, "open-vgpu-k8s-plugin: preload library not found, refusing to advertise slices:", err)
+			os.Exit(1)
+		}
 	}
 
 	gpus, err := discoverGPUs()
@@ -156,12 +179,37 @@ func main() {
 		}()
 		go func() { _ = ms.ListenAndServe() }()
 	}
+	if *webhookAddr != "" {
+		ws := &http.Server{Addr: *webhookAddr, Handler: srv.Handler(), ReadHeaderTimeout: 5 * time.Second}
+		go func() {
+			<-ctx.Done()
+			_ = ws.Close()
+		}()
+		go func() {
+			if *tlsCert != "" && *tlsKey != "" {
+				_ = ws.ListenAndServeTLS(*tlsCert, *tlsKey)
+			} else {
+				_ = ws.ListenAndServe()
+			}
+		}()
+	}
 	if *apiSockPath != "" {
 		go func() {
 			if err := srv.ServeUnix(ctx, *apiSockPath); err != nil {
 				fmt.Fprintln(os.Stderr, "open-vgpu-k8s-plugin: unix api:", err)
 			}
 		}()
+	}
+
+	if *kubeletDir != "" {
+		kubeletDone := make(chan struct{})
+		go func() {
+			defer close(kubeletDone)
+			_ = plugin.NewKubeletPlugin(srv, *kubeletDir).Run(ctx)
+		}()
+		<-ctx.Done()
+		<-kubeletDone
+		return
 	}
 
 	fmt.Fprintf(os.Stderr, "open-vgpu-k8s-plugin: serving %s (%d virtual slices across %d GPUs) on %s\n",

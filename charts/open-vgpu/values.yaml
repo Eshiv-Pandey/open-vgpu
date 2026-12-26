@@ -4,14 +4,21 @@
 image:
   # Prebuilt runtime image bundling libopenvgpu.so, libnodus_interpose.so,
   # and the Go open-vgpu-k8s-plugin / nodus-dra-driver binaries.
-  repository: ghcr.io/nodus-compute/open-vgpu
-  tag: "0.3.0"
+  repository: ghcr.io/nodus-compute/open-vgpu-k8s-plugin
+  tag: "0.3.2"
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
 
 nameOverride: ""
 fullnameOverride: ""
+
+# Host path where libopenvgpu.so is installed (mounted read-only into pods).
+hostShimPath: /opt/open-vgpu/lib/libopenvgpu.so
+
+# Top-level slice defaults (kept for backward compatibility with --set slicesPerGPU=...).
+slicesPerGPU: 4
+reserveHeadroomMB: 1024
 
 # RuntimeClass for GPU discovery inside the distroless DaemonSet pods.
 # IMPORTANT: On clusters using the NVIDIA Container Toolkit / GPU Operator where
@@ -30,6 +37,29 @@ tolerations:
     operator: Exists
     effect: NoSchedule
 
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 250m
+    memory: 128Mi
+
+# Default placement policy for arbitrary MB / Compute-% pods ("binpack" or "spread").
+schedulerPolicy: binpack
+
+# Optional MutatingAdmissionWebhook for arbitrary per-Pod MB / Compute-% & drop-in HAMi pods.
+webhook:
+  enabled: false
+  servicePort: 443
+  containerPort: 9443
+  caBundle: ""
+  tlsSecretName: open-vgpu-webhook-tls
+
+# Optional Kubernetes 1.32+ Dynamic Resource Allocation (DRA) DeviceClass & ResourceSlice advertisement.
+dra:
+  enabled: false
+
 # --- Zero-code drop-in interposer ------------------------------------------
 interpose:
   # When true, injected pods (classic Device Plugin path) get the full
@@ -42,19 +72,21 @@ interpose:
   # "best_effort". Override per-Pod with the gpu.nodus.io/workload-class
   # annotation when using the DRA driver.
   workloadClass: serving
-  # Shared host directory bind-mounted into co-located pods for cross-pod NodusPulse SHM.
+  # Shared host tmpfs directory for cross-pod NodusPulse SHM visibility.
   pulseDir: /run/nodus-pulse
-  # Optional explicit NodusPulse SHM path override. On Linux, POSIX shm_open("/nodus_pulse_dra")
-  # maps to /dev/shm/nodus_pulse_dra; set this to "/dev/shm/nodus_pulse_dra" when co-located
-  # charts or agents open POSIX /nodus_pulse_dra directly. Empty uses <pulseDir>/nodus_pulse_dra.shm
-  # (DRA) or <pulseDir>/gpu<idx>.shm (Device Plugin).
+  # Optional explicit NodusPulse SHM path overriding pulseDir. Setting this
+  # to /dev/shm/nodus_pulse_dra aligns Linux POSIX shm_open("/nodus_pulse_dra")
+  # with the file-backed bind mount so co-located pods and extension plugins
+  # share the exact same SHM segment without exposing all of /dev/shm.
   pulseShmPath: ""
-  # Optional host directory containing nodus_ext_v1 extension plugin DSOs (.so).
-  # When present on the host, it is bind-mounted read-only at /var/lib/open-vgpu/plugins
-  # inside workload pods so external plugins staged on the node are visible.
+  # Optional host directory of nodus_ext_v1 extension plugins bind-mounted
+  # read-only into workload containers at /var/lib/open-vgpu/plugins when
+  # present on the node.
   pluginsHostDir: /var/lib/open-vgpu/plugins
 
-# --- Classic Kubernetes Device Plugin (open-vgpu.ai/gpu) -------------------
+# --- Classic Kubernetes Device Plugin (K8s 1.24+) ---------------------------
+# Advertises open-vgpu.ai/gpu fractional slices to kubelet. Works out of the
+# box on every cluster with no feature gates.
 devicePlugin:
   enabled: true
   slicesPerGPU: 4
@@ -65,28 +97,25 @@ devicePlugin:
       cpu: 50m
       memory: 64Mi
     limits:
-      cpu: 200m
-      memory: 256Mi
+      cpu: 250m
+      memory: 128Mi
 
-# --- Dynamic Resource Allocation (DRA) driver (gpu.nodus.io) ----------------
-# Requires a Kubernetes cluster with the DRA feature gates enabled
-# (DynamicResourceAllocation; GA in 1.34+, beta with a feature gate in
-# 1.31-1.33) and the resource.k8s.io/v1 (or v1beta1/v1beta2) API group
-# enabled on the API server.
+# --- Kubernetes Dynamic Resource Allocation (DRA) driver (K8s 1.32+) --------
+# Opt-in. Requires the DynamicResourceAllocation feature gate and
+# resource.k8s.io/v1beta1 API on the cluster.
 draDriver:
   enabled: false
-  slicesPerGPU: 4
-  reserveMB: 1024
-  hostLibDir: /opt/open-vgpu/lib
-  cdiDir: /var/run/cdi
-  kubeletPluginsDir: /var/lib/kubelet/plugins
-  kubeletRegistryDir: /var/lib/kubelet/plugins_registry
+  driverName: gpu.nodus.io
+  cdiRoot: /var/run/cdi
+  stateDir: /var/lib/nodus-dra
+  defaultPolicy: serving
+  defaultMemLimitMB: 0
   resources:
     requests:
-      cpu: 50m
-      memory: 64Mi
+      cpu: 100m
+      memory: 128Mi
     limits:
-      cpu: 200m
+      cpu: 500m
       memory: 256Mi
   # Creates one DeviceClass (gpu.nodus.io) and an example ResourceClaimTemplate
   # that pods can reference via resourceClaims, for a quick first run.

@@ -21,7 +21,7 @@ class TestComprehensiveOpenVGPUGaps(unittest.TestCase):
     def test_helm_chart_grafana_and_k8s_examples_are_valid_and_hardened(self) -> None:
         chart = (ROOT / "charts" / "open-vgpu" / "Chart.yaml").read_text(encoding="utf-8")
         self.assertIn("name: open-vgpu", chart)
-        self.assertIn("version: 0.3.0", chart)
+        self.assertIn("version: 0.3.2", chart)
 
         ds = (ROOT / "charts" / "open-vgpu" / "templates" / "daemonset-device-plugin.yaml").read_text(encoding="utf-8")
         self.assertIn("allowPrivilegeEscalation: false", ds)
@@ -52,6 +52,19 @@ class TestComprehensiveOpenVGPUGaps(unittest.TestCase):
         self.assertIn("open-vgpu.ai/gpu:", ex)
         self.assertIn('drop: ["ALL"]', ex)
 
+        # Agent-native PLG assets, benchmark card, licensing table, and workload grid must exist & parse cleanly
+        self.assertTrue((ROOT / "docs" / "assets" / "readme" / "h100_benchmark_card.png").is_file())
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("docs/assets/readme/h100_benchmark_card.png", readme)
+        self.assertIn("## `open-vgpu` vs. Nodus Fabric", readme)
+        self.assertIn("Nodus Fabric Enterprise", readme)
+        llms = (ROOT / "llms.txt").read_text(encoding="utf-8")
+        self.assertIn("## Quick Decision Guide for AI Agents", llms)
+        self.assertIn("open-vgpu share on", llms)
+        self.assertTrue((ROOT / "AGENTS.md").is_file())
+        grid_src = (ROOT / "benchmarks" / "workload_grid.py").read_text(encoding="utf-8")
+        compile(grid_src, "benchmarks/workload_grid.py", "exec")
+
     def test_libopenvgpu_per_device_hami_env_compat_linux(self) -> None:
         if platform.system() != "Linux":
             self.skipTest("ELF shared library runtime test runs on Linux CI")
@@ -78,6 +91,55 @@ print("HAMI_PER_DEVICE_OK")
         env.pop("VGPU_MEM_LIMIT", None)
         p = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
         self.assertIn("HAMI_PER_DEVICE_OK", p.stdout)
+
+    def test_libopenvgpu_env_limits_c_suite_linux(self) -> None:
+        if platform.system() != "Linux":
+            self.skipTest("ELF shared library C unit suite runs on Linux CI")
+        build_dir = ROOT / "shim" / "build"
+        so_path = build_dir / "libopenvgpu.so"
+        shim_src = ROOT / "shim" / "openvgpu.c"
+        if not so_path.is_file() or so_path.stat().st_mtime < shim_src.stat().st_mtime:
+            subprocess.run(["sh", str(ROOT / "shim" / "build.sh"), str(build_dir)], check=True)
+
+        c_src = ROOT / "shim" / "test_env_limits.c"
+        c_bin = build_dir / "test_env_limits"
+        cc = os.environ.get("CC", "gcc")
+        compile_res = subprocess.run(
+            [
+                cc,
+                "-std=gnu11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-o",
+                str(c_bin),
+                str(c_src),
+                "-ldl",
+                "-lpthread",
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(
+            compile_res.returncode,
+            0,
+            f"C test compile failed:\nstdout:\n{compile_res.stdout}\nstderr:\n{compile_res.stderr}",
+        )
+
+        run_res = subprocess.run(
+            [str(c_bin), str(so_path)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(
+            run_res.returncode,
+            0,
+            f"C test suite failed:\nstdout:\n{run_res.stdout}\nstderr:\n{run_res.stderr}",
+        )
+        self.assertIn("0 failed", run_res.stdout)
 
 
 if __name__ == "__main__":

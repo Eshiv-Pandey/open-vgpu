@@ -1,16 +1,15 @@
-name: CI (Graph-Affected Tests)
+name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
+  push:
     branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: nodus-gpu-ci-${{ github.event.pull_request.number || github.ref }}
+  group: open-vgpu-ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -29,6 +28,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Verify Open-Core Model A boundary & Apache-2.0 invariants
+        run: python3 tools/check_opencore_boundary.py
       - id: impact
         run: |
           if [ "${{ github.event_name }}" = "push" ]; then
@@ -52,7 +53,7 @@ jobs:
             echo "$CHANGED" | grep -q '^rust/' && echo "run_rust=true" >> "$GITHUB_OUTPUT" || echo "run_rust=false" >> "$GITHUB_OUTPUT"
             echo "$CHANGED" | grep -qE '^(runtime/|scripts/audit_boundary.sh)' && echo "run_runtime=true" >> "$GITHUB_OUTPUT" || echo "run_runtime=false" >> "$GITHUB_OUTPUT"
             echo "$CHANGED" | grep -q '^integrations/dra-driver/' && echo "run_dra=true" >> "$GITHUB_OUTPUT" || echo "run_dra=false" >> "$GITHUB_OUTPUT"
-            echo "$CHANGED" | grep -qE '^(charts/open-vgpu/|Dockerfile$)' && echo "run_helm=true" >> "$GITHUB_OUTPUT" || echo "run_helm=false" >> "$GITHUB_OUTPUT"
+            echo "$CHANGED" | grep -qE '^(charts|deploy)/|^Dockerfile$|^\.github/workflows/ci\.yml$' && echo "run_helm=true" >> "$GITHUB_OUTPUT" || echo "run_helm=false" >> "$GITHUB_OUTPUT"
           fi
 
   test:
@@ -87,7 +88,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.23"
+          go-version-file: integrations/k8s-device-plugin/go.mod
       - name: Build & test Kubernetes Device Plugin (Go)
         working-directory: integrations/k8s-device-plugin
         run: |
@@ -121,13 +122,13 @@ jobs:
           UBSAN_OPTIONS=halt_on_error=1 ASAN_OPTIONS=detect_leaks=1 make -C runtime test-sanitized
       - name: TSan thread-safety conformance (NodusYield + NodusPulse)
         run: make -C runtime test-tsan
-      - name: Apache-2.0 open-core boundary audit (6 gates)
+      - name: Apache-2.0 open-core boundary audit (5 gates)
         run: ./scripts/audit_boundary.sh
 
   test-dra-driver:
-    name: "Kubernetes DRA driver (gpu.nodus.io)"
-    needs: [scope, test-runtime]
-    if: needs.scope.outputs.run_dra == 'true' && (needs.test-runtime.result == 'success' || needs.test-runtime.result == 'skipped')
+    name: "Kubernetes DRA driver (integrations/dra-driver)"
+    needs: scope
+    if: needs.scope.outputs.run_dra == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -143,43 +144,52 @@ jobs:
           CGO_ENABLED=1 go test ./...
           CGO_ENABLED=1 go build -o /dev/null .
 
-  test-helm:
-    name: "Helm chart (charts/open-vgpu)"
+  lint-helm:
     needs: scope
     if: needs.scope.outputs.run_helm == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: azure/setup-helm@v4
-        with:
-          version: "v3.16.4"
-      - name: helm lint
-        run: helm lint charts/open-vgpu
-      - name: helm template (default values)
-        run: helm template open-vgpu charts/open-vgpu > /tmp/render-default.yaml
-      - name: helm template (DRA driver enabled)
-        run: helm template open-vgpu charts/open-vgpu --set draDriver.enabled=true > /tmp/render-dra.yaml
-      - name: helm template (legacy libopenvgpu.so shim)
-        run: helm template open-vgpu charts/open-vgpu --set interpose.enabled=false > /tmp/render-noshim.yaml
+      - name: Install Helm & kubeconform
+        run: |
+          set -euo pipefail
+          BIN_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/helm-tools.XXXXXX")"
+          HELM_VERSION="v3.19.0"
+          KUBECONFORM_VERSION="v0.8.0"
+          curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" | tar -xz -C "$BIN_DIR" --strip-components=1 linux-amd64/helm
+          curl -fsSL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" | tar -xz -C "$BIN_DIR" kubeconform
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+          "$BIN_DIR/helm" version
+          "$BIN_DIR/kubeconform" -v
+      - name: Lint Helm chart
+        run: helm lint --strict charts/open-vgpu
+      - name: Validate rendered Helm chart
+        run: |
+          set -o pipefail
+          helm template open-vgpu charts/open-vgpu --namespace kube-system | kubeconform -strict -summary -verbose
+      - name: Validate rendered Helm chart (non-default values)
+        run: |
+          set -o pipefail
+          helm template open-vgpu charts/open-vgpu --namespace kube-system             --set slicesPerGPU=8             --set webhook.enabled=true             --set nodeSelector.accelerator=nvidia             --set 'tolerations=null' | kubeconform -strict -summary
+      - name: Validate rendered Helm chart (DRA driver & legacy shim)
+        run: |
+          set -o pipefail
+          helm template open-vgpu charts/open-vgpu --namespace kube-system --set draDriver.enabled=true > /tmp/render-dra.yaml
+          helm template open-vgpu charts/open-vgpu --namespace kube-system --set interpose.enabled=false | kubeconform -strict -summary
+      - name: Validate example Kubernetes manifests
+        run: kubeconform -strict -summary -verbose deploy/examples/workloads.yaml
       - name: Verify Dockerfile builds cleanly
         run: docker build --no-cache -t open-vgpu:ci-check .
 
   ci-ok:
     name: ci-ok
-    needs: [scope, test, test-k8s-go, test-rust, test-runtime, test-dra-driver, test-helm]
+    needs: [scope, test, test-k8s-go, test-rust, test-runtime, test-dra-driver, lint-helm]
     if: always()
     runs-on: ubuntu-24.04
     steps:
       - name: Check required CI outcomes
         run: |
-          for pair in \
-            "scope:${{ needs.scope.result }}:strict" \
-            "test:${{ needs.test.result }}:allow-skip" \
-            "test-k8s-go:${{ needs.test-k8s-go.result }}:allow-skip" \
-            "test-rust:${{ needs.test-rust.result }}:allow-skip" \
-            "test-runtime:${{ needs.test-runtime.result }}:allow-skip" \
-            "test-dra-driver:${{ needs.test-dra-driver.result }}:allow-skip" \
-            "test-helm:${{ needs.test-helm.result }}:allow-skip"; do
+          for pair in             "scope:${{ needs.scope.result }}:strict"             "test:${{ needs.test.result }}:allow-skip"             "test-k8s-go:${{ needs.test-k8s-go.result }}:allow-skip"             "test-rust:${{ needs.test-rust.result }}:allow-skip"             "test-runtime:${{ needs.test-runtime.result }}:allow-skip"             "test-dra-driver:${{ needs.test-dra-driver.result }}:allow-skip"             "lint-helm:${{ needs.lint-helm.result }}:allow-skip"; do
             name="${pair%%:*}"
             rest="${pair#*:}"
             res="${rest%%:*}"
