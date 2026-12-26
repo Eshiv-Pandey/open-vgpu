@@ -49,22 +49,26 @@ typedef struct { unsigned int version; unsigned long long total, reserved, free,
 #define HID __attribute__((visibility("hidden")))
 
 static uint64_t limit_b, reserve_b;
+static uint64_t dev_limit_b[MAXDEV];
 static int log_lvl;
-static uint64_t used_b[MAXDEV], peak_b[MAXDEV];
+static uint64_t used_b[MAXDEV];
+
+static inline uint64_t limit_for(int dev) {
+    if (dev < 0 || dev >= MAXDEV) return limit_b;
+    return dev_limit_b[dev] ? dev_limit_b[dev] : limit_b;
+}
 
 struct shslot { int pid, pad; uint64_t used[MAXDEV]; };
 struct shreg { uint32_t magic, nslot; uint64_t limit; struct shslot s[NSLOT]; };
 #define SHMAGIC 0x6f766770
 static struct shreg *shr;
 static int shr_fd = -1, shr_me = -1;
+static pthread_mutex_t shr_mu = PTHREAD_MUTEX_INITIALIZER; /* flock does not exclude threads sharing shr_fd */
 
 typedef void *(*dlsym_t)(void *, const char *);
 HID __attribute__((used)) void *vgpu_real_dlsym = NULL;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 
-enum { N_CALL, N_DENY, N_DLSYM, N_GETPROC, N_GETPROC_ID, N_GETPROC_NAME, N_REAL_DIFF, N_STAT };
-static uint64_t gstat[N_STAT];
-#define BUMP(x) __atomic_fetch_add(&(x), 1, __ATOMIC_RELAXED)
 #define LOAD(x) __atomic_load_n(&(x), __ATOMIC_ACQUIRE)
 
 #define HOOKS(X)                                                                                                     \
@@ -83,6 +87,12 @@ static uint64_t gstat[N_STAT];
     X(cuMemMap, "cuMemMap", 0, 0)                                                                                    \
     X(cuMemUnmap, "cuMemUnmap", 0, 0)                                                                                \
     X(cuMemRetainAllocationHandle, "cuMemRetainAllocationHandle", 0, 0)                                              \
+    X(cuArrayCreate_v2, "cuArrayCreate", 3020, 0)                                                                    \
+    X(cuArray3DCreate_v2, "cuArray3DCreate", 3020, 0)                                                                \
+    X(cuArrayDestroy, "cuArrayDestroy", 0, 0)                                                                        \
+    X(cuMipmappedArrayCreate, "cuMipmappedArrayCreate", 0, 0)                                                        \
+    X(cuMipmappedArrayDestroy, "cuMipmappedArrayDestroy", 0, 0)                                                      \
+    X(cuDevicePrimaryCtxReset_v2, "cuDevicePrimaryCtxReset", 11000, 0)                                              \
     X(cuMemGetInfo_v2, "cuMemGetInfo", 3020, 0)                                                                      \
     X(cuDeviceTotalMem_v2, "cuDeviceTotalMem", 3020, 0)                                                              \
     X(cuGetProcAddress, "cuGetProcAddress", 0, 0)                                                                    \
@@ -93,7 +103,7 @@ static uint64_t gstat[N_STAT];
 #define ENUM(n, b, v, p) F_##n,
 enum { HOOKS(ENUM) F_cuCtxGetDevice, F_nvmlDeviceGetIndex, F_N };
 
-struct fn { const char *name, *base; int minver, ptsz; void *hook; void *real; uint64_t calls; };
+struct fn { const char *name, *base; int minver, ptsz; void *hook; void *real; };
 static struct fn F[F_N];
 
 static void vlog(int lvl, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -107,19 +117,63 @@ static void vlog(int lvl, const char *fmt, ...) {
     fprintf(stderr, "[open-vgpu %d] %s\n", (int)getpid(), buf);
 }
 
+static int is_ascii_space(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
+static unsigned char ascii_lower(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
+static uint64_t scale_bytes(double v, uint64_t m) {
+    double bytes = v * (double)m;
+    if (!__builtin_isfinite(bytes) || bytes < 1.0 || bytes >= 0x1p64) return 0;
+    return (uint64_t)bytes;
+}
+
 static uint64_t parse_size(const char *s) {
-    if (!s || !*s) return 0;
+    if (!s) return 0;
+    const char *p = s;
+    while (is_ascii_space((unsigned char)*p)) p++;
+    if (!*p) return 0;
     char *end;
-    double v = strtod(s, &end);
+    double v = strtod(p, &end);
+    if (end == p || !__builtin_isfinite(v) || v <= 0.0) return 0;
     uint64_t m = 1;
-    switch (*end | 0x20) {
-    case 'k': m = 1ULL << 10; break;
-    case 'm': m = 1ULL << 20; break;
-    case 'g': m = 1ULL << 30; break;
-    case 't': m = 1ULL << 40; break;
-    default: break;
+    const char *u = end;
+    unsigned char c0 = ascii_lower((unsigned char)*u);
+    if (c0 == 'b') {
+        u++;
+    } else if (c0 == 'k' || c0 == 'm' || c0 == 'g' || c0 == 't') {
+        if (c0 == 'k') m = 1ULL << 10;
+        else if (c0 == 'm') m = 1ULL << 20;
+        else if (c0 == 'g') m = 1ULL << 30;
+        else m = 1ULL << 40;
+        u++;
+        unsigned char c1 = ascii_lower((unsigned char)*u);
+        if (c1 == 'b') {
+            u++;
+        } else if (c1 == 'i') {
+            u++;
+            if (ascii_lower((unsigned char)*u) == 'b') u++;
+        }
     }
-    return v > 0 ? (uint64_t)(v * (double)m) : 0;
+    while (is_ascii_space((unsigned char)*u)) u++;
+    if (*u != '\0') return 0;
+    return scale_bytes(v, m);
+}
+
+static uint64_t parse_mb(const char *s) {
+    if (!s) return 0;
+    const char *p = s;
+    while (is_ascii_space((unsigned char)*p)) p++;
+    if (!*p) return 0;
+    char *end;
+    double v = strtod(p, &end);
+    if (end == p || !__builtin_isfinite(v) || v <= 0.0) return 0;
+    while (is_ascii_space((unsigned char)*end)) end++;
+    if (*end != '\0') return 0;
+    return scale_bytes(v, 1ULL << 20);
 }
 
 static dlsym_t real_dlsym(void) {
@@ -162,8 +216,7 @@ static void *real(int i) {
 static void set_real(int i, void *p) {
     if (!p || is_hook(p)) return;
     void *was = NULL;
-    if (!__atomic_compare_exchange_n(&F[i].real, &was, p, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && was != p)
-        BUMP(gstat[N_REAL_DIFF]);
+    __atomic_compare_exchange_n(&F[i].real, &was, p, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
 
 /* Shared container memory cap region (VGPU_SHARED) */
@@ -223,33 +276,29 @@ static uint64_t vused(int dev) {
     return reserve_b + (shr ? shared_sum(dev, 0) : LOAD(used_b[dev]));
 }
 
-static void bump_peak(int dev) {
-    uint64_t u = vused(dev), p = LOAD(peak_b[dev]);
-    while (u > p && !__atomic_compare_exchange_n(&peak_b[dev], &p, u, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
-}
-
 static int take_room(int dev, uint64_t n, const char *what) {
     if (dev < 0 || dev >= MAXDEV) dev = 0;
+    uint64_t lim = limit_for(dev);
     int ok = 1;
     if (shr) {
+        pthread_mutex_lock(&shr_mu);
         flock(shr_fd, LOCK_EX);
         int me = my_slot();
-        if (me < 0 || (limit_b && reserve_b + shared_sum(dev, 1) + n > limit_b)) ok = 0;
+        if (me < 0 || (lim && reserve_b + shared_sum(dev, 1) + n > lim)) ok = 0;
         else __atomic_fetch_add(&shr->s[me].used[dev], n, __ATOMIC_ACQ_REL);
         flock(shr_fd, LOCK_UN);
+        pthread_mutex_unlock(&shr_mu);
     } else {
         uint64_t cur = LOAD(used_b[dev]);
         do {
-            if (limit_b && reserve_b + cur + n > limit_b) { ok = 0; break; }
+            if (lim && reserve_b + cur + n > lim) { ok = 0; break; }
         } while (!__atomic_compare_exchange_n(&used_b[dev], &cur, cur + n, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
     }
     if (!ok) {
-        BUMP(gstat[N_DENY]);
         vlog(1, "%s of %llu MiB refused on device %d: %llu of %llu MiB used", what, (unsigned long long)(n >> 20), dev,
-             (unsigned long long)(vused(dev) >> 20), (unsigned long long)(limit_b >> 20));
+             (unsigned long long)(vused(dev) >> 20), (unsigned long long)(lim >> 20));
         return 0;
     }
-    bump_peak(dev);
     return 1;
 }
 
@@ -313,11 +362,10 @@ static int drop(struct ent **t, uint64_t k, struct ent *out) {
     return 0;
 }
 
-static void note(int i) { BUMP(F[i].calls); BUMP(gstat[N_CALL]); }
 #define NEED(IDX) if (!real(IDX)) return CUDA_ERROR_NOT_INITIALIZED
 
 #define ALLOC_BODY(IDX, DEV, SIZE, PTR, CALL)                                                                        \
-    init(); note(IDX); NEED(IDX);                                                                                    \
+    init(); NEED(IDX);                                                                                               \
     int dev_ = (DEV); uint64_t n_ = (SIZE);                                                                          \
     if (!take_room(dev_, n_, F[IDX].name)) return CUDA_ERROR_OUT_OF_MEMORY;                                          \
     CUresult r_ = (CALL);                                                                                            \
@@ -355,7 +403,7 @@ VIS CUresult cuMemAllocFromPoolAsync_ptsz(CUdeviceptr *p, size_t n, CUpool pool,
 }
 
 VIS CUresult cuMemAllocPitch_v2(CUdeviceptr *p, size_t *pitch, size_t w, size_t h, unsigned elem) {
-    init(); note(F_cuMemAllocPitch_v2); NEED(F_cuMemAllocPitch_v2);
+    init(); NEED(F_cuMemAllocPitch_v2);
     int dev = cur_dev();
     uint64_t guess = (uint64_t)((w + 511) & ~(size_t)511) * h;
     if (!take_room(dev, guess, "cuMemAllocPitch_v2")) return CUDA_ERROR_OUT_OF_MEMORY;
@@ -373,7 +421,7 @@ VIS CUresult cuMemAllocPitch_v2(CUdeviceptr *p, size_t *pitch, size_t w, size_t 
 }
 
 static CUresult free_common(int idx, CUdeviceptr p, CUstream s) {
-    init(); note(idx); NEED(idx);
+    init(); NEED(idx);
     struct ent e;
     pthread_mutex_lock(&mu);
     int had = p && drop(t_ptr, p, &e);
@@ -405,9 +453,10 @@ static void unref_locked(CUmemHandle h) {
 }
 
 VIS CUresult cuMemCreate(CUmemHandle *h, size_t n, const void *prop, unsigned long long flags) {
-    init(); note(F_cuMemCreate); NEED(F_cuMemCreate);
+    init(); NEED(F_cuMemCreate);
     const int *loc = prop ? (const int *)((const char *)prop + 8) : NULL;
-    int dev = loc && loc[0] == LOC_DEVICE ? loc[1] : cur_dev();
+    if (loc && loc[0] != LOC_DEVICE) return ((create_fn)real(F_cuMemCreate))(h, n, prop, flags); /* host memory */
+    int dev = loc ? loc[1] : cur_dev();
     if (!take_room(dev, n, "cuMemCreate")) return CUDA_ERROR_OUT_OF_MEMORY;
     CUresult r = ((create_fn)real(F_cuMemCreate))(h, n, prop, flags);
     if (r != CUDA_SUCCESS) { give_room(dev, n); return r; }
@@ -416,14 +465,14 @@ VIS CUresult cuMemCreate(CUmemHandle *h, size_t n, const void *prop, unsigned lo
 }
 
 VIS CUresult cuMemRelease(CUmemHandle h) {
-    init(); note(F_cuMemRelease); NEED(F_cuMemRelease);
+    init(); NEED(F_cuMemRelease);
     CUresult r = ((release_fn)real(F_cuMemRelease))(h);
     if (r == CUDA_SUCCESS) { pthread_mutex_lock(&mu); unref_locked(h); pthread_mutex_unlock(&mu); }
     return r;
 }
 
 VIS CUresult cuMemMap(CUdeviceptr p, size_t n, size_t off, CUmemHandle h, unsigned long long flags) {
-    init(); note(F_cuMemMap); NEED(F_cuMemMap);
+    init(); NEED(F_cuMemMap);
     CUresult r = ((map_fn)real(F_cuMemMap))(p, n, off, h, flags);
     if (r == CUDA_SUCCESS) {
         pthread_mutex_lock(&mu);
@@ -435,19 +484,25 @@ VIS CUresult cuMemMap(CUdeviceptr p, size_t n, size_t off, CUmemHandle h, unsign
 }
 
 VIS CUresult cuMemUnmap(CUdeviceptr p, size_t n) {
-    init(); note(F_cuMemUnmap); NEED(F_cuMemUnmap);
+    init(); NEED(F_cuMemUnmap);
     CUresult r = ((unmap_fn)real(F_cuMemUnmap))(p, n);
     if (r == CUDA_SUCCESS) {
         struct ent m;
         pthread_mutex_lock(&mu);
-        if (drop(t_map, p, &m)) unref_locked(m.aux);
+        CUdeviceptr a = p;
+        while (a < p + n && drop(t_map, a, &m)) { unref_locked(m.aux); a += m.size; }
+        for (int b = 0; a < p + n && b < NB; b++)          /* rare: an untracked mapping left a gap */
+            for (struct ent *e = t_map[b], *next; e; e = next) {
+                next = e->next;
+                if (e->key >= p && e->key < p + n && drop(t_map, e->key, &m)) unref_locked(m.aux);
+            }
         pthread_mutex_unlock(&mu);
     }
     return r;
 }
 
 VIS CUresult cuMemRetainAllocationHandle(CUmemHandle *h, void *addr) {
-    init(); note(F_cuMemRetainAllocationHandle); NEED(F_cuMemRetainAllocationHandle);
+    init(); NEED(F_cuMemRetainAllocationHandle);
     CUresult r = ((retain_fn)real(F_cuMemRetainAllocationHandle))(h, addr);
     if (r == CUDA_SUCCESS) {
         pthread_mutex_lock(&mu);
@@ -458,11 +513,146 @@ VIS CUresult cuMemRetainAllocationHandle(CUmemHandle *h, void *addr) {
     return r;
 }
 
+/* CUDA 2D/3D arrays and mipmapped arrays (textures, surfaces, and hardware video planes). */
+typedef void *CUarr;
+typedef struct { size_t width, height; unsigned format, channels; } arr_desc;
+typedef struct { size_t width, height, depth; unsigned format, channels, flags; } arr3d_desc;
+#define ARRAY_LAYERED 0x01u
+#define ARRAY_CUBEMAP 0x04u
+#define ARRAY_SPARSE 0x40u
+#define ARRAY_DEFERRED 0x80u
+#define ARRAY_HUGE (1ULL << 62)
+static struct ent *t_array[NB], *t_mipmap[NB];
+
+static uint64_t array_block_bytes(unsigned fmt, unsigned channels, unsigned *edge) {
+    *edge = 1;
+    switch (fmt) {
+    case 0x01: case 0x08: return channels;                                                     /* int8 / uint8 */
+    case 0x02: case 0x09: case 0x10: return 2ULL * channels;                                   /* int16 / uint16 / fp16 */
+    case 0x03: case 0x0a: case 0x20: return 4ULL * channels;                                   /* int32 / uint32 / fp32 */
+    case 0xc0: case 0xc1: case 0xc2: case 0xc6: case 0xc7: case 0xc8: return channels;         /* (u|s)norm8 */
+    case 0xc3: case 0xc4: case 0xc5: case 0xc9: case 0xca: case 0xcb: return 2ULL * channels;  /* (u|s)norm16 */
+    case 0x50: return 4;                                                                       /* 10-10-10-2 */
+    case 0xb0: case 0xbc: return 1;                                                            /* NV12 / Y8 luma base */
+    case 0xb1: case 0xb2: case 0xb3: case 0xb6: case 0xbd: return 2;                           /* P010/P016/NV16/YUY2/Y16 */
+    case 0x91: case 0x92: case 0x97: case 0x98: *edge = 4; return 8;                           /* BC1, BC4 (4x4 -> 8B) */
+    case 0x93: case 0x94: case 0x95: case 0x96: case 0x99: case 0x9a:
+    case 0x9b: case 0x9c: case 0x9d: case 0x9e: *edge = 4; return 16;                          /* BC2/3/5/6H/7 (4x4 -> 16B) */
+    default: return 0;
+    }
+}
+
+static uint64_t calc_array_bytes(const arr3d_desc *d, unsigned levels) {
+    if (!d || !d->width || (d->flags & (ARRAY_SPARSE | ARRAY_DEFERRED))) return 0;
+    unsigned edge = 1;
+    uint64_t unit = array_block_bytes(d->format, d->channels, &edge);
+    if (!unit) return 0;
+    size_t w = d->width, h = d->height ? d->height : 1, z = d->depth ? d->depth : 1;
+    int layered = (d->flags & (ARRAY_LAYERED | ARRAY_CUBEMAP)) != 0;
+    size_t span = w > h ? w : h;
+    if (!layered && z > span) span = z;
+    unsigned max_lv = 1;
+    while (span >>= 1) max_lv++;
+    if (!levels) levels = 1;
+    if (levels > max_lv) levels = max_lv;
+    uint64_t total = 0;
+    for (unsigned l = 0; l < levels; l++) {
+        uint64_t lw = (w >> l) ? (w >> l) : 1;
+        uint64_t lh = (h >> l) ? (h >> l) : 1;
+        uint64_t lz = layered ? z : ((z >> l) ? (z >> l) : 1);
+        lw = lw / edge + (lw % edge != 0);
+        lh = lh / edge + (lh % edge != 0);
+        uint64_t n = 0;
+        if (__builtin_mul_overflow(lw, lh, &n) || __builtin_mul_overflow(n, lz, &n) ||
+            __builtin_mul_overflow(n, unit, &n) || n > ARRAY_HUGE || total > ARRAY_HUGE - n)
+            return ARRAY_HUGE;
+        if (d->format == 0xb0 || d->format == 0xb1 || d->format == 0xb2) n += n / 2; /* 4:2:0 chroma plane */
+        total += n;
+    }
+    return total;
+}
+
+typedef CUresult (*arr_fn)(CUarr *, const arr_desc *);
+typedef CUresult (*arr3d_fn)(CUarr *, const arr3d_desc *);
+typedef CUresult (*mipmap_fn)(CUarr *, const arr3d_desc *, unsigned);
+typedef CUresult (*arr_free_fn)(CUarr);
+
+#define ARRAY_ALLOC_BODY(IDX, TBL, BYTES, HPTR, CALL)                                                                \
+    init(); NEED(IDX);                                                                                               \
+    if (!(HPTR)) return ((CALL));                                                                                    \
+    int dev_ = cur_dev(); uint64_t n_ = (BYTES);                                                                     \
+    if (n_ && !take_room(dev_, n_, F[IDX].name)) return CUDA_ERROR_OUT_OF_MEMORY;                                    \
+    CUresult r_ = (CALL);                                                                                            \
+    if (r_ != CUDA_SUCCESS) { if (n_) give_room(dev_, n_); return r_; }                                              \
+    if (n_) { pthread_mutex_lock(&mu); put(TBL, (uint64_t)(uintptr_t)(*(HPTR)), n_, dev_, 0); pthread_mutex_unlock(&mu); } \
+    return r_;
+
+VIS CUresult cuArrayCreate_v2(CUarr *h, const arr_desc *d) {
+    arr3d_desc full = {0};
+    if (d) full = (arr3d_desc){d->width, d->height, 0, d->format, d->channels, 0};
+    ARRAY_ALLOC_BODY(F_cuArrayCreate_v2, t_array, calc_array_bytes(&full, 1), h, ((arr_fn)real(F_cuArrayCreate_v2))(h, d))
+}
+
+VIS CUresult cuArray3DCreate_v2(CUarr *h, const arr3d_desc *d) {
+    ARRAY_ALLOC_BODY(F_cuArray3DCreate_v2, t_array, calc_array_bytes(d, 1), h, ((arr3d_fn)real(F_cuArray3DCreate_v2))(h, d))
+}
+
+VIS CUresult cuMipmappedArrayCreate(CUarr *h, const arr3d_desc *d, unsigned levels) {
+    ARRAY_ALLOC_BODY(F_cuMipmappedArrayCreate, t_mipmap, calc_array_bytes(d, levels), h,
+                     ((mipmap_fn)real(F_cuMipmappedArrayCreate))(h, d, levels))
+}
+
+static CUresult destroy_array_common(int idx, struct ent **tbl, CUarr h) {
+    init(); NEED(idx);
+    struct ent e;
+    pthread_mutex_lock(&mu);
+    int had = h && drop(tbl, (uint64_t)(uintptr_t)h, &e);
+    pthread_mutex_unlock(&mu);
+    CUresult r = ((arr_free_fn)real(idx))(h);
+    if (r != CUDA_SUCCESS && had) {
+        pthread_mutex_lock(&mu); put(tbl, (uint64_t)(uintptr_t)h, e.size, e.dev, 0); pthread_mutex_unlock(&mu);
+    } else if (had) {
+        give_room(e.dev, e.size);
+    }
+    return r;
+}
+
+VIS CUresult cuArrayDestroy(CUarr h) { return destroy_array_common(F_cuArrayDestroy, t_array, h); }
+VIS CUresult cuMipmappedArrayDestroy(CUarr h) { return destroy_array_common(F_cuMipmappedArrayDestroy, t_mipmap, h); }
+
+static void drop_device_entries_locked(struct ent **tbl, CUdevice dev) {
+    for (int b = 0; b < NB; b++)
+        for (struct ent **pp = &tbl[b]; *pp;) {
+            struct ent *e = *pp;
+            if (e->dev != dev) { pp = &e->next; continue; }
+            *pp = e->next;
+            give_room(dev, e->size);
+            free_ent(e);
+        }
+}
+
+/* A primary context reset frees the device's ordinary allocations and arrays. VMM handles survive it. */
+typedef CUresult (*reset_fn)(CUdevice);
+
+VIS CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
+    init(); NEED(F_cuDevicePrimaryCtxReset_v2);
+    CUresult r = ((reset_fn)real(F_cuDevicePrimaryCtxReset_v2))(dev);
+    if (r == CUDA_SUCCESS) {
+        pthread_mutex_lock(&mu);
+        drop_device_entries_locked(t_ptr, dev);
+        drop_device_entries_locked(t_array, dev);
+        drop_device_entries_locked(t_mipmap, dev);
+        pthread_mutex_unlock(&mu);
+    }
+    return r;
+}
+
 /* Virtualized memory reporting (cuMemGetInfo, cuDeviceTotalMem, NVML) */
 static void clamp_mem(int dev, uint64_t *tot, uint64_t *fre, uint64_t *use) {
-    if (!limit_b) return;
+    uint64_t lim = limit_for(dev);
+    if (!lim) return;
     uint64_t u = vused(dev);
-    uint64_t t = limit_b < *tot ? limit_b : *tot;
+    uint64_t t = lim < *tot ? lim : *tot;
     uint64_t f = u < t ? t - u : 0;
     if (f > *fre) f = *fre;
     *tot = t;
@@ -477,7 +667,7 @@ typedef nvmlReturn_t (*nvml_mem2_fn)(nvmlDevice_t, nvmlMemory_v2_t *);
 typedef nvmlReturn_t (*nvml_idx_fn)(nvmlDevice_t, unsigned *);
 
 VIS CUresult cuMemGetInfo_v2(size_t *fre, size_t *tot) {
-    init(); note(F_cuMemGetInfo_v2); NEED(F_cuMemGetInfo_v2);
+    init(); NEED(F_cuMemGetInfo_v2);
     CUresult r = ((meminfo_fn)real(F_cuMemGetInfo_v2))(fre, tot);
     if (r == CUDA_SUCCESS && fre && tot) {
         uint64_t t = *tot, f = *fre;
@@ -488,9 +678,10 @@ VIS CUresult cuMemGetInfo_v2(size_t *fre, size_t *tot) {
 }
 
 VIS CUresult cuDeviceTotalMem_v2(size_t *bytes, CUdevice dev) {
-    init(); note(F_cuDeviceTotalMem_v2); NEED(F_cuDeviceTotalMem_v2);
+    init(); NEED(F_cuDeviceTotalMem_v2);
     CUresult r = ((totmem_fn)real(F_cuDeviceTotalMem_v2))(bytes, dev);
-    if (r == CUDA_SUCCESS && bytes && limit_b && limit_b < *bytes) *bytes = (size_t)limit_b;
+    uint64_t lim = limit_for(dev);
+    if (r == CUDA_SUCCESS && bytes && lim && lim < *bytes) *bytes = (size_t)lim;
     return r;
 }
 
@@ -501,27 +692,33 @@ static int nvml_dev(nvmlDevice_t d) {
 }
 
 VIS nvmlReturn_t nvmlDeviceGetMemoryInfo(nvmlDevice_t d, nvmlMemory_t *m) {
-    init(); note(F_nvmlDeviceGetMemoryInfo);
+    init();
     nvml_mem_fn f = real(F_nvmlDeviceGetMemoryInfo);
     if (!f) return 12;
     nvmlReturn_t r = f(d, m);
-    if (r == 0 && m && limit_b) {
-        uint64_t t = m->total, fr = m->free, u = m->used;
-        clamp_mem(nvml_dev(d), &t, &fr, &u);
-        m->total = t; m->free = fr; m->used = u;
+    if (r == 0 && m) {
+        int dev = nvml_dev(d);
+        if (limit_for(dev)) {
+            uint64_t t = m->total, fr = m->free, u = m->used;
+            clamp_mem(dev, &t, &fr, &u);
+            m->total = t; m->free = fr; m->used = u;
+        }
     }
     return r;
 }
 
 VIS nvmlReturn_t nvmlDeviceGetMemoryInfo_v2(nvmlDevice_t d, nvmlMemory_v2_t *m) {
-    init(); note(F_nvmlDeviceGetMemoryInfo_v2);
+    init();
     nvml_mem2_fn f = real(F_nvmlDeviceGetMemoryInfo_v2);
     if (!f) return 12;
     nvmlReturn_t r = f(d, m);
-    if (r == 0 && m && limit_b) {
-        uint64_t t = m->total, fr = m->free, u = m->used;
-        clamp_mem(nvml_dev(d), &t, &fr, &u);
-        m->total = t; m->free = fr; m->used = u; m->reserved = 0;
+    if (r == 0 && m) {
+        int dev = nvml_dev(d);
+        if (limit_for(dev)) {
+            uint64_t t = m->total, fr = m->free, u = m->used;
+            clamp_mem(dev, &t, &fr, &u);
+            m->total = t; m->free = fr; m->used = u; m->reserved = 0;
+        }
     }
     return r;
 }
@@ -534,7 +731,6 @@ static CUresult swap_proc(const char *sym, void **pfn, int ver, cuuint64_t flags
         if (!F[i].hook || !F[i].base[0]) continue;
         if (real(i) == p) {
             *pfn = F[i].hook;
-            BUMP(gstat[N_GETPROC]); BUMP(gstat[N_GETPROC_ID]);
             return r;
         }
     }
@@ -545,7 +741,6 @@ static CUresult swap_proc(const char *sym, void **pfn, int ver, cuuint64_t flags
             if (!strcmp(F[i].base, sym) && F[i].ptsz == ptsz && ver >= F[i].minver) {
                 set_real(i, p);
                 *pfn = F[i].hook;
-                BUMP(gstat[N_GETPROC]); BUMP(gstat[N_GETPROC_NAME]);
                 return r;
             }
         }
@@ -557,13 +752,13 @@ typedef CUresult (*getproc_fn)(const char *, void **, int, cuuint64_t);
 typedef CUresult (*getproc2_fn)(const char *, void **, int, cuuint64_t, void *);
 
 VIS CUresult cuGetProcAddress(const char *sym, void **pfn, int ver, cuuint64_t flags) {
-    init(); note(F_cuGetProcAddress);
+    init();
     getproc_fn f = real(F_cuGetProcAddress);
     return swap_proc(sym, pfn, ver, flags, f ? f(sym, pfn, ver, flags) : 500);
 }
 
 VIS CUresult cuGetProcAddress_v2(const char *sym, void **pfn, int ver, cuuint64_t flags, void *status) {
-    init(); note(F_cuGetProcAddress_v2);
+    init();
     getproc2_fn f = real(F_cuGetProcAddress_v2);
     return swap_proc(sym, pfn, ver, flags, f ? f(sym, pfn, ver, flags, status) : 500);
 }
@@ -576,7 +771,6 @@ HID __attribute__((used)) void *vgpu_dlsym_dispatch(void *h, const char *sym) {
     for (int i = 0; i < F_N; i++)
         if (F[i].hook && !strcmp(F[i].name, sym)) {
             set_real(i, p);
-            BUMP(gstat[N_DLSYM]);
             return F[i].hook;
         }
     return p;
@@ -606,21 +800,46 @@ VIS void *dlsym(void *h, const char *sym) {
 static void after_fork_child(void) {
     shr_me = -1;
     for (int d = 0; d < MAXDEV; d++) used_b[d] = 0;
+    pthread_mutex_init(&shr_mu, NULL);
+    /* flock locks belong to the open file description, which fork shares: reopen so the lock excludes the parent. */
+    if (shr_fd >= 0) {
+        char me[32];
+        snprintf(me, sizeof me, "/proc/self/fd/%d", shr_fd);
+        int fd = open(me, O_RDWR | O_CLOEXEC);
+        if (fd >= 0) { close(shr_fd); shr_fd = fd; }
+    }
 }
 
-#define ROW(n, b, v, p) {#n, b, v, p, (void *)n, 0, 0},
-static struct fn F[F_N] = {HOOKS(ROW){"cuCtxGetDevice", "", 0, 0, 0, 0, 0}, {"nvmlDeviceGetIndex", "", 0, 0, 0, 0, 0}};
+#define ROW(n, b, v, p) {#n, b, v, p, (void *)n, 0},
+static struct fn F[F_N] = {HOOKS(ROW){"cuCtxGetDevice", "", 0, 0, 0, 0}, {"nvmlDeviceGetIndex", "", 0, 0, 0, 0}};
 
 static void real_init(void) {
     const char *e;
     log_lvl = (e = getenv("VGPU_LOG")) ? atoi(e) : 0;
-    limit_b = (e = getenv("VGPU_MEM_LIMIT_MB")) && *e ? (uint64_t)(strtod(e, NULL) * (double)(1ULL << 20))
-                                                     : parse_size(getenv("VGPU_MEM_LIMIT"));
+    limit_b = parse_mb(getenv("VGPU_MEM_LIMIT_MB"));
+    if (!limit_b) limit_b = parse_size(getenv("VGPU_MEM_LIMIT"));
+    /* Drop-in HAMi-core env compatibility: global + per-GPU ordinal limits (0..15). */
+    if (!limit_b) limit_b = parse_size(getenv("CUDA_DEVICE_MEMORY_LIMIT"));
+    for (int d = 0; d < MAXDEV; d++) {
+        char k[40];
+        snprintf(k, sizeof k, "CUDA_DEVICE_MEMORY_LIMIT_%d", d);
+        uint64_t dl = parse_size(getenv(k));
+        if (dl) dev_limit_b[d] = dl;
+    }
     reserve_b = parse_size(getenv("VGPU_RESERVE"));
     const char *sh = getenv("VGPU_SHARED");
+    if (!sh || !*sh) sh = getenv("CUDA_DEVICE_MEMORY_SHARED_CACHE");
     if (sh && *sh && strcmp(sh, "none")) shared_open(sh);
     pthread_atfork(NULL, NULL, after_fork_child);
     vlog(1, "open-vgpu cap %llu MiB", (unsigned long long)(limit_b >> 20));
+    for (int d = 0; d < MAXDEV; d++)
+        if (dev_limit_b[d])
+            vlog(1, "open-vgpu device %d cap %llu MiB", d, (unsigned long long)(dev_limit_b[d] >> 20));
+}
+
+VIS uint64_t openvgpu_limit_for_device(int dev) {
+    init();
+    return limit_for(dev);
 }
 
 static void init(void) { pthread_once(&once, real_init); }

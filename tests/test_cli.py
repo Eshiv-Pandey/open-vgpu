@@ -5,9 +5,9 @@ import io
 import json
 from pathlib import Path
 
-from nodus_dc.cli import main, parser, sync_connection
-from nodus_dc.service import Service
-from nodus_dc.store import Store
+from open_vgpu.cli import main, parser, sync_connection
+from open_vgpu.service import Service
+from open_vgpu.store import Store
 from tests.test_authority import Backend, Clock
 
 
@@ -33,6 +33,13 @@ class CliTests(unittest.TestCase):
         self.assertEqual(args.required_compensation, "CashUSD")
         self.assertEqual(args.node_identity_file, "/var/lib/nodus/node.json")
         self.assertEqual(args.available_until, 1234)
+
+    def test_share_help_lists_off_action(self):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout), self.assertRaises(SystemExit) as exit_:
+            parser().parse_args(["share", "--help"])
+        self.assertEqual(exit_.exception.code, 0)
+        self.assertIn("100% local", stdout.getvalue())
 
     def test_unexpected_connection_failure_revokes_runtime_admission_in_memory(self):
         class Broken:

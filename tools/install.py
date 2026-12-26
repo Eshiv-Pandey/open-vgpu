@@ -28,10 +28,14 @@ def digest(path):
 COMPATIBILITY_PROBE = """
 import json, sys
 try:
-    from nodus_dc.store import Store
+    try:
+        from open_vgpu.store import Store
+        from open_vgpu import service
+    except ModuleNotFoundError:
+        from nodus_dc.store import Store
+        from nodus_dc import service
     Store(sys.argv[1])
     if sys.argv[2] == 'recovery':
-        from nodus_dc import service
         protocol = getattr(service, 'RECOVERY_UPGRADE_PROTOCOL', None)
         if type(protocol) is not int or protocol != 1:
             raise RuntimeError('candidate lacks recovery-upgrade protocol')
@@ -84,12 +88,61 @@ def state_compatible(python, state, *, snapshot_timeout=10, require_recovery=Fal
             raise RuntimeError("candidate cannot open the current authority state or provide the required recovery protocol; active installation and state were not changed")
 
 
+def install_wheel_offline(destination, wheel):
+    """Install a pure-Python wheel into destination venv, falling back cleanly if ensurepip is absent."""
+    try:
+        venv.EnvBuilder(with_pip=True).create(destination)
+        subprocess.run([str(destination / "bin/python"), "-I", "-m", "pip", "install", "--no-index", "--no-deps",
+                        "--disable-pip-version-check", str(wheel)], check=True,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=60)
+        return
+    except (subprocess.SubprocessError, OSError):
+        pass
+    # Clean-room Ubuntu/Debian images often omit python3-venv (ensurepip); unpack purelib wheel directly.
+    import shutil
+    if destination.exists():
+        shutil.rmtree(destination)
+    venv.EnvBuilder(with_pip=False).create(destination)
+    python = destination / "bin/python"
+    site_dir = Path(subprocess.check_output(
+        [str(python), "-I", "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+        text=True, timeout=15,
+    ).strip())
+    site_dir.mkdir(parents=True, exist_ok=True)
+    entry_points_text = ""
+    with zipfile.ZipFile(wheel) as zf:
+        zf.extractall(site_dir)
+        for name in zf.namelist():
+            if name.endswith(".dist-info/entry_points.txt"):
+                entry_points_text = zf.read(name).decode("utf-8")
+    in_console = False
+    for raw in entry_points_text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_console = line == "[console_scripts]"
+            continue
+        if in_console and "=" in line:
+            cmd_name, target = [x.strip() for x in line.split("=", 1)]
+            mod_name, func_name = [x.strip() for x in target.split(":", 1)]
+            script_path = destination / "bin" / cmd_name
+            script_path.write_text(
+                f"#!{python}\nimport sys\nfrom {mod_name} import {func_name}\nif __name__ == '__main__':\n    sys.exit({func_name}())\n",
+                encoding="utf-8",
+            )
+            os.chmod(script_path, 0o755)
+
+
 def validate_wheel(wheel):
     if not wheel.is_file() or wheel.suffix != ".whl":
         raise RuntimeError("supply the local wheel with --wheel")
     with zipfile.ZipFile(wheel) as archive:
         metadata = [n for n in archive.namelist() if n.endswith(".dist-info/METADATA")]
-        if len(metadata) != 1 or "Name: nodus-datacenter\n" not in archive.read(metadata[0]).decode():
+        if len(metadata) != 1:
+            raise RuntimeError("wheel is not the expected product")
+        meta_txt = archive.read(metadata[0]).decode("utf-8", errors="replace")
+        if "Name: open-vgpu\n" not in meta_txt and "Name: nodus-datacenter\n" not in meta_txt:
             raise RuntimeError("wheel is not the expected product")
 
 
@@ -98,7 +151,7 @@ def read_manifest(prefix, state):
     if not marker.exists():
         return None
     manifest = json.loads(marker.read_text())
-    if manifest.get("product") != "nodus-datacenter" or manifest.get("state_dir") != str(state):
+    if manifest.get("product") not in {"open-vgpu", "nodus-datacenter"} or manifest.get("state_dir") != str(state):
         raise RuntimeError("installation ownership or state directory does not match")
     return manifest
 
@@ -137,11 +190,8 @@ def preflight_candidate(args, prefix, state):
         return
     with tempfile.TemporaryDirectory(prefix="nodus-wheel-compatibility-") as folder:
         probe = Path(folder) / "candidate"
-        venv.EnvBuilder(with_pip=True).create(probe)
+        install_wheel_offline(probe, wheel)
         python = probe / "bin/python"
-        subprocess.run([str(python), "-I", "-m", "pip", "install", "--no-index", "--no-deps",
-                        "--disable-pip-version-check", str(wheel)], check=True,
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=60)
         state_compatible(python, state, require_recovery=recovery)
 
 
@@ -213,7 +263,7 @@ def initialize_prefix(prefix, state):
         raise RuntimeError("a new install requires an empty dedicated prefix")
     prefix.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix="."+prefix.name+".bootstrap-", dir=prefix.parent))
-    manifest = {"product": "nodus-datacenter", "installation_id": str(uuid.uuid4()),
+    manifest = {"product": "open-vgpu", "installation_id": str(uuid.uuid4()),
                 "state_dir": str(state), "releases": {}, "retired_releases": {},
                 "preserved_directories": [], "pending": None}
     save_manifest(stage, manifest)
@@ -367,8 +417,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.recovery_upgrade and args.action != "install":
         raise RuntimeError("--recovery-upgrade is available only for install")
-    if sys.version_info < (3, 11):
-        raise RuntimeError("Python 3.11 or newer is required")
+    if sys.version_info < (3, 10):
+        raise RuntimeError("Python 3.10 or newer is required")
     prefix, state = Path(args.prefix).resolve(), Path(args.state_dir).resolve()
     if prefix in {Path("/"), Path.home(), Path("/usr"), Path("/opt"), state} or prefix in state.parents or state in prefix.parents:
         raise RuntimeError("use dedicated, disjoint installation and persistent state directories")
@@ -411,10 +461,8 @@ def install_locked(args, prefix, state):
             manifest["pending"] = {"kind": "install", "release": release, "wheel_sha256": digest(wheel),
                                    "recovery_upgrade": args.recovery_upgrade}
             save_manifest(prefix, manifest)
-            venv.EnvBuilder(with_pip=True).create(destination)
-            subprocess.run([str(destination / "bin/python"), "-I", "-m", "pip", "install", "--no-index", "--no-deps",
-                            "--disable-pip-version-check", str(wheel)], check=True, stdout=subprocess.DEVNULL)
-            subprocess.run([str(destination / "bin/python"), "-I", "-m", "nodus_dc", "--version"], check=True, stdout=subprocess.DEVNULL)
+            install_wheel_offline(destination, wheel)
+            subprocess.run([str(destination / "bin/python"), "-I", "-m", "open_vgpu", "--version"], check=True, stdout=subprocess.DEVNULL)
             owned = [str(p.relative_to(prefix)) for p in destination.rglob("*") if p.is_file() or p.is_symlink()]
             manifest["releases"][release] = {"wheel_sha256": digest(wheel), "files": sorted(owned)}
             manifest["pending"] = None

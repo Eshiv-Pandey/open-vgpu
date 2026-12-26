@@ -4,16 +4,39 @@ build-backend = "build_backend"
 backend-path = ["."]
 
 [project]
-name = "nodus-datacenter"
-version = "0.1.0.dev17"
-description = "Nodus GPU: open-source GPU virtualization, local training and inference, and one-click Nodus Pro capacity sharing"
-requires-python = ">=3.11"
+name = "open-vgpu"
+version = "0.3.2"
+description = "Sub-GPU virtualization and fractional memory scheduling for AI workloads on Kubernetes, Docker, and bare-metal Linux"
+readme = "README.md"
+requires-python = ">=3.10"
 license = {text = "Apache-2.0"}
-authors = [{name = "Nodus"}]
+authors = [{name = "Nodus Compute"}]
+keywords = ["gpu", "vgpu", "cuda", "nvidia", "kubernetes", "fractional-gpu", "pytorch", "vllm", "hami", "mps"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Intended Audience :: System Administrators",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: C",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: System :: Distributed Computing",
+]
 dependencies = []
 
+[project.urls]
+Homepage = "https://data-center.nodus-compute.ai"
+Repository = "https://github.com/nodus-compute/open-vgpu"
+Documentation = "https://github.com/nodus-compute/open-vgpu#readme"
+Research = "https://research.nodus-compute.ai"
+Issues = "https://github.com/nodus-compute/open-vgpu/issues"
+
 [project.scripts]
-open-vgpu = "nodus_dc.cli:main"
-vgpu = "nodus_dc.cli:main"
-nodus-gpu = "nodus_dc.cli:main"
-nodus-dc = "nodus_dc.cli:main"
+open-vgpu = "open_vgpu.cli:main"
+vgpu = "open_vgpu.cli:main"
