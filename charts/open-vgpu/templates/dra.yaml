@@ -1,0 +1,13 @@
+{{- if (.Values.dra).enabled }}
+apiVersion: {{ (.Values.dra).apiVersion | default "resource.k8s.io/v1beta1" }}
+kind: DeviceClass
+metadata:
+  name: {{ (.Values.dra).deviceClassName | default "gpu.open-vgpu.ai" }}
+  labels:
+    {{- include "open-vgpu.labels" . | nindent 4 }}
+    app.kubernetes.io/component: dra
+spec:
+  selectors:
+    - cel:
+        expression: {{ printf "device.driver == %q" ((.Values.dra).driverName | default "gpu.open-vgpu.ai") | quote }}
+{{- end }}

@@ -1,0 +1,72 @@
+# Kubernetes Job executing open-vgpu's multi-tenant enterprise soak & acceptance harness
+# against live vLLM or SGLang endpoints and emitting signed JSON + Markdown acceptance reports.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: open-vgpu-multitenant-soak
+  namespace: open-vgpu-soak
+  labels:
+    app.kubernetes.io/name: open-vgpu-soak
+    app.kubernetes.io/part-of: open-vgpu
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 3600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: open-vgpu-soak
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+      containers:
+        - name: soak-harness
+          image: ghcr.io/nodus-compute/open-vgpu/runtime:0.3.2
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "/opt/open-vgpu/scripts/soak/run_multitenant_soak.py"]
+          args:
+            - "--mode=live"
+            - "--engine=vllm"
+            - "--interactive-url=http://vllm-interactive.open-vgpu-soak.svc.cluster.local:8000"
+            - "--batch-url=http://vllm-batch.open-vgpu-soak.svc.cluster.local:8000"
+            - "--adversarial-url=http://vllm-adversarial.open-vgpu-soak.svc.cluster.local:8000"
+            - "--metrics-url=http://vllm-interactive.open-vgpu-soak.svc.cluster.local:8000/metrics"
+            - "--model=Qwen/Qwen2.5-1.5B-Instruct"
+            - "--duration-sec=900"
+            - "--interactive-concurrency=4"
+            - "--batch-concurrency=4"
+            - "--adversarial-concurrency=2"
+            - "--max-interactive-p99-ttft-ms=500"
+            - "--max-interactive-p99-itl-ms=80"
+            - "--max-leak-slope-mib-per-min=16"
+            - "--signing-key-file=/etc/open-vgpu-signing/signing.key"
+            - "--out-json=/reports/acceptance-report.json"
+            - "--out-md=/reports/acceptance-report.md"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            - name: reports
+              mountPath: /reports
+            - name: signing-key
+              mountPath: /etc/open-vgpu-signing
+              readOnly: true
+      volumes:
+        - name: reports
+          emptyDir: {}
+        - name: signing-key
+          secret:
+            secretName: open-vgpu-report-signing-key
+            optional: true

@@ -1,0 +1,36 @@
+# Multi-stage OCI runtime image for open-vgpu CLI, host authority & C11 interposer.
+ARG VERSION=0.3.2
+ARG REVISION=dev
+
+FROM gcc:13-bookworm AS shim-builder
+WORKDIR /src
+COPY shim/ shim/
+RUN sh shim/build.sh /out
+
+FROM python:3.12-slim AS wheel-builder
+WORKDIR /src
+COPY pyproject.toml build_backend.py LICENSE README.md PROVENANCE.json ./
+COPY src/ src/
+COPY shim/ shim/
+RUN mkdir -p /dist && python3 -c "import build_backend; print(build_backend.build_wheel('/dist'))"
+
+FROM python:3.12-slim AS runtime
+ARG VERSION=0.3.2
+ARG REVISION=dev
+LABEL org.opencontainers.image.title="open-vgpu-runtime" \
+      org.opencontainers.image.description="Zero-dependency open-vgpu runtime CLI, serving qualification harness & C11 CUDA/NVML interposer" \
+      org.opencontainers.image.source="https://github.com/nodus-compute/open-vgpu" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}"
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    OPEN_VGPU_SHIM_PATH=/opt/open-vgpu/lib/libopenvgpu.so
+RUN mkdir -p /opt/open-vgpu/lib /opt/open-vgpu/scripts/soak
+COPY --from=shim-builder /out/libopenvgpu.so /opt/open-vgpu/lib/libopenvgpu.so
+COPY --from=wheel-builder /dist/*.whl /tmp/dist/
+COPY scripts/soak/ /opt/open-vgpu/scripts/soak/
+RUN pip install --no-cache-dir --no-deps --no-index /tmp/dist/*.whl && rm -rf /tmp/dist
+USER 65532:65532
+ENTRYPOINT ["open-vgpu"]
+CMD ["--help"]

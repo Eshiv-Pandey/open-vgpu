@@ -4,21 +4,33 @@ metadata:
   name: open-vgpu-device-plugin
   namespace: {{ .Release.Namespace }}
   labels:
-    app.kubernetes.io/name: open-vgpu
-    app.kubernetes.io/instance: {{ .Release.Name }}
+    {{- include "open-vgpu.labels" . | nindent 4 }}
 spec:
+  revisionHistoryLimit: {{ .Values.revisionHistoryLimit | default 10 }}
+  minReadySeconds: {{ .Values.minReadySeconds | default 5 }}
+  updateStrategy:
+    type: {{ (.Values.updateStrategy).type | default "RollingUpdate" }}
+    {{- if eq ((.Values.updateStrategy).type | default "RollingUpdate") "RollingUpdate" }}
+    rollingUpdate:
+      maxUnavailable: {{ ((.Values.updateStrategy).rollingUpdate).maxUnavailable | default 1 }}
+      {{- if ((.Values.updateStrategy).rollingUpdate).maxSurge }}
+      maxSurge: {{ ((.Values.updateStrategy).rollingUpdate).maxSurge }}
+      {{- end }}
+    {{- end }}
   selector:
     matchLabels:
-      app.kubernetes.io/name: open-vgpu
-      app.kubernetes.io/instance: {{ .Release.Name }}
+      {{- include "open-vgpu.selectorLabels" . | nindent 6 }}
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: open-vgpu
-        app.kubernetes.io/instance: {{ .Release.Name }}
+        {{- include "open-vgpu.selectorLabels" . | nindent 8 }}
     spec:
       serviceAccountName: open-vgpu-device-plugin
       priorityClassName: system-node-critical
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds | default 30 }}
+      {{- with (include "open-vgpu.imagePullSecrets" .) }}
+      {{- . | nindent 6 }}
+      {{- end }}
       {{- with .Values.runtimeClassName }}
       runtimeClassName: {{ . }}
       {{- end }}
@@ -34,8 +46,8 @@ spec:
       {{- end }}
       initContainers:
         - name: install-shim
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          image: {{ include "open-vgpu.initImage" . | quote }}
+          imagePullPolicy: {{ include "open-vgpu.initImagePullPolicy" . }}
           command:
             - /bin/sh
             - -ec
@@ -52,13 +64,52 @@ spec:
               mountPath: /host-open-vgpu-lib
       containers:
         - name: open-vgpu-k8s-plugin
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          image: {{ include "open-vgpu.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - "--slices-per-gpu={{ .Values.slicesPerGPU }}"
             - "--reserve-mb={{ .Values.reserveHeadroomMB }}"
             - "--shim-path={{ .Values.hostShimPath }}"
             - "--kubelet-dir=/var/lib/kubelet/device-plugins"
+            {{- if (.Values.metrics).enabled }}
+            - "--metrics-addr=:{{ (.Values.metrics).port | default 9402 }}"
+            {{- end }}
+            {{- if (.Values.webhook).enabled }}
+            - "--webhook-addr=:{{ (.Values.webhook).containerPort | default 9443 }}"
+            {{- if (.Values.webhook).tlsSecretName }}
+            - "--tls-cert=/etc/open-vgpu/webhook-tls/tls.crt"
+            - "--tls-key=/etc/open-vgpu/webhook-tls/tls.key"
+            {{- end }}
+            {{- end }}
+          {{- if or (.Values.metrics).enabled (.Values.webhook).enabled }}
+          ports:
+            {{- if (.Values.metrics).enabled }}
+            - name: metrics
+              containerPort: {{ (.Values.metrics).port | default 9402 }}
+              protocol: TCP
+            {{- end }}
+            {{- if (.Values.webhook).enabled }}
+            - name: webhook
+              containerPort: {{ (.Values.webhook).containerPort | default 9443 }}
+              protocol: TCP
+            {{- end }}
+          {{- end }}
+          {{- if (.Values.metrics).enabled }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 3
+            periodSeconds: 10
+            timeoutSeconds: 3
+          {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -72,6 +123,14 @@ spec:
             - name: open-vgpu-lib
               mountPath: /opt/open-vgpu/lib
               readOnly: true
+            {{- if and (.Values.webhook).enabled (.Values.webhook).tlsSecretName }}
+            - name: webhook-tls
+              mountPath: /etc/open-vgpu/webhook-tls
+              readOnly: true
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
       volumes:
         - name: device-plugin
           hostPath:
@@ -80,3 +139,12 @@ spec:
           hostPath:
             path: /opt/open-vgpu/lib
             type: DirectoryOrCreate
+        {{- if and (.Values.webhook).enabled (.Values.webhook).tlsSecretName }}
+        - name: webhook-tls
+          secret:
+            secretName: {{ .Values.webhook.tlsSecretName }}
+            optional: true
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}

@@ -1,0 +1,23 @@
+{{- if (.Values.podDisruptionBudget).enabled }}
+{{- $hasMin := not (kindIs "invalid" .Values.podDisruptionBudget.minAvailable) }}
+{{- $hasMax := not (kindIs "invalid" .Values.podDisruptionBudget.maxUnavailable) }}
+{{- if and $hasMin $hasMax }}
+{{- fail "podDisruptionBudget.minAvailable and podDisruptionBudget.maxUnavailable cannot both be set" }}
+{{- end }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name }}-device-plugin
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "open-vgpu.labels" . | nindent 4 }}
+spec:
+  {{- if $hasMin }}
+  minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
+  {{- else }}
+  maxUnavailable: {{ .Values.podDisruptionBudget.maxUnavailable | default 1 }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "open-vgpu.selectorLabels" . | nindent 6 }}
+{{- end }}

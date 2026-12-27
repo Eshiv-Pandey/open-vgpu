@@ -23,6 +23,8 @@ jobs:
       run_go: ${{ steps.native.outputs.run_go }}
       run_rust: ${{ steps.native.outputs.run_rust }}
       run_helm: ${{ steps.native.outputs.run_helm }}
+      run_k8s_resilience: ${{ steps.native.outputs.run_k8s_resilience }}
+      run_soak: ${{ steps.native.outputs.run_soak }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,11 +46,15 @@ jobs:
             echo "run_go=true" >> "$GITHUB_OUTPUT"
             echo "run_rust=true" >> "$GITHUB_OUTPUT"
             echo "run_helm=true" >> "$GITHUB_OUTPUT"
+            echo "run_k8s_resilience=true" >> "$GITHUB_OUTPUT"
+            echo "run_soak=true" >> "$GITHUB_OUTPUT"
           else
             CHANGED=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")
             echo "$CHANGED" | grep -q '^integrations/k8s-device-plugin/' && echo "run_go=true" >> "$GITHUB_OUTPUT" || echo "run_go=false" >> "$GITHUB_OUTPUT"
             echo "$CHANGED" | grep -q '^rust/' && echo "run_rust=true" >> "$GITHUB_OUTPUT" || echo "run_rust=false" >> "$GITHUB_OUTPUT"
-            echo "$CHANGED" | grep -qE '^(charts|deploy)/|^\.github/workflows/ci\.yml$' && echo "run_helm=true" >> "$GITHUB_OUTPUT" || echo "run_helm=false" >> "$GITHUB_OUTPUT"
+            echo "$CHANGED" | grep -qE '^(charts|deploy)/|^tests/test_k8s_resilience\.py$|^\.github/workflows/ci\.yml$' && echo "run_helm=true" >> "$GITHUB_OUTPUT" || echo "run_helm=false" >> "$GITHUB_OUTPUT"
+            echo "$CHANGED" | grep -qE '^(charts/open-vgpu|integrations/k8s-device-plugin|shim|tests/k8s)/|^\.github/workflows/ci\.yml$' && echo "run_k8s_resilience=true" >> "$GITHUB_OUTPUT" || echo "run_k8s_resilience=false" >> "$GITHUB_OUTPUT"
+            echo "$CHANGED" | grep -qE '^(scripts/soak|deploy/soak)/|^tests/test_multitenant_soak\.py$|^\.github/workflows/ci\.yml$' && echo "run_soak=true" >> "$GITHUB_OUTPUT" || echo "run_soak=false" >> "$GITHUB_OUTPUT"
           fi
 
   test:
@@ -84,7 +90,13 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: integrations/k8s-device-plugin/go.mod
-      - name: Build & test Kubernetes Device Plugin (Go)
+      - name: Install pinned Helm for Go Helm-rollback resilience tests
+        run: |
+          set -euo pipefail
+          BIN_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/go-helm.XXXXXX")"
+          curl -fsSL "https://get.helm.sh/helm-v3.19.0-linux-amd64.tar.gz" | tar -xz -C "$BIN_DIR" --strip-components=1 linux-amd64/helm
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+      - name: Build & test Kubernetes Device Plugin & Multi-Node Resilience Suite (Go)
         working-directory: integrations/k8s-device-plugin
         run: |
           go vet ./...
@@ -109,6 +121,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Install Helm & kubeconform
         run: |
           set -euo pipefail
@@ -126,20 +141,95 @@ jobs:
         run: |
           set -o pipefail
           helm template open-vgpu charts/open-vgpu --namespace kube-system | kubeconform -strict -summary -verbose
-      - name: Validate rendered Helm chart (non-default values)
+      - name: Validate rendered Helm chart (enterprise matrix: digests, air-gap, PDB, webhook, DRA, cleanup)
         run: |
           set -o pipefail
           helm template open-vgpu charts/open-vgpu --namespace kube-system \
             --set slicesPerGPU=8 \
             --set webhook.enabled=true \
+            --set dra.enabled=true \
+            --set metrics.enabled=true \
+            --set podDisruptionBudget.enabled=true \
+            --set cleanup.enabled=true \
+            --set global.imageRegistry=airgap.corp.internal:5000 \
+            --set image.digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
             --set nodeSelector.accelerator=nvidia \
-            --set 'tolerations=null' | kubeconform -strict -summary
-      - name: Validate example Kubernetes manifests
-        run: kubeconform -strict -summary -verbose deploy/examples/workloads.yaml
+            --set 'tolerations=null' | kubeconform -strict -summary -kubernetes-version 1.32.0
+      - name: Run Helm enterprise & clean-rollback contract test suite
+        run: PYTHONPATH=src python3 -m unittest tests.test_k8s_resilience -v
+      - name: Validate example & multi-tenant soak Kubernetes manifests
+        run: |
+          kubeconform -strict -summary -verbose \
+            deploy/examples/workloads.yaml \
+            deploy/soak/vllm-multitenant-deployment.yaml \
+            deploy/soak/sglang-multitenant-deployment.yaml \
+            deploy/soak/soak-harness-job.yaml
+
+  test-k8s-resilience:
+    needs: scope
+    if: needs.scope.outputs.run_k8s_resilience == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned kind, kubectl & Helm
+        run: |
+          set -euo pipefail
+          BIN_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/k8s-e2e.XXXXXX")"
+          curl -fsSL "https://kind.sigs.k8s.io/dl/v0.27.0/kind-linux-amd64" -o "$BIN_DIR/kind"
+          curl -fsSL "https://dl.k8s.io/release/v1.32.2/bin/linux/amd64/kubectl" -o "$BIN_DIR/kubectl"
+          curl -fsSL "https://get.helm.sh/helm-v3.19.0-linux-amd64.tar.gz" | tar -xz -C "$BIN_DIR" --strip-components=1 linux-amd64/helm
+          chmod +x "$BIN_DIR/kind" "$BIN_DIR/kubectl" "$BIN_DIR/helm"
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+          "$BIN_DIR/kind" version
+          "$BIN_DIR/kubectl" version --client
+          "$BIN_DIR/helm" version
+      - name: Run Multi-Node Kind Resilience, Preemption, Drain, DaemonSet Restart & Helm Rollback E2E Suite
+        run: bash tests/k8s/verify_multinode_resilience.sh
+
+  test-multitenant-soak:
+    needs: scope
+    if: needs.scope.outputs.run_soak == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run deterministic multi-tenant vLLM & SGLang soak acceptance harness
+        env:
+          OPEN_VGPU_REPORT_SIGNING_KEY: ci-ephemeral-acceptance-verification-key
+        run: |
+          set -euo pipefail
+          mkdir -p soak-reports
+          for engine in vllm sglang; do
+            python3 scripts/soak/run_multitenant_soak.py \
+              --mode mock \
+              --engine "$engine" \
+              --duration-sec 4 \
+              --sample-interval-sec 0.2 \
+              --interactive-concurrency 2 \
+              --batch-concurrency 2 \
+              --adversarial-concurrency 1 \
+              --out-json "soak-reports/${engine}-acceptance-report.json" \
+              --out-md "soak-reports/${engine}-acceptance-report.md"
+            python3 scripts/soak/run_multitenant_soak.py \
+              --verify-report "soak-reports/${engine}-acceptance-report.json"
+          done
+      - name: Run multi-tenant soak unit & negative fail-closed tests
+        run: PYTHONPATH=src python3 -m unittest tests.test_multitenant_soak -v
+      - name: Upload signed multi-tenant soak acceptance reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: multitenant-soak-reports-${{ github.sha }}
+          path: soak-reports/
+          if-no-files-found: error
+          retention-days: 14
 
   ci-ok:
     name: ci-ok
-    needs: [scope, test, test-k8s-go, test-rust, lint-helm]
+    needs: [scope, test, test-k8s-go, test-rust, lint-helm, test-k8s-resilience, test-multitenant-soak]
     if: always()
     runs-on: ubuntu-24.04
     steps:
@@ -150,7 +240,9 @@ jobs:
             "test:${{ needs.test.result }}:allow-skip" \
             "test-k8s-go:${{ needs.test-k8s-go.result }}:allow-skip" \
             "test-rust:${{ needs.test-rust.result }}:allow-skip" \
-            "lint-helm:${{ needs.lint-helm.result }}:allow-skip"; do
+            "lint-helm:${{ needs.lint-helm.result }}:allow-skip" \
+            "test-k8s-resilience:${{ needs.test-k8s-resilience.result }}:allow-skip" \
+            "test-multitenant-soak:${{ needs.test-multitenant-soak.result }}:allow-skip"; do
             name="${pair%%:*}"
             rest="${pair#*:}"
             res="${rest%%:*}"

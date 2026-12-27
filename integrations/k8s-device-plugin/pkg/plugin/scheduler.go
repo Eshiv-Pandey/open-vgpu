@@ -3,6 +3,8 @@ package plugin
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,6 +35,8 @@ type PodGPURequest struct {
 	NoUseGPUUUIDs    map[string]bool
 	GangGroup        string // Volcano PodGroup (scheduling.k8s.io/group-name) or Kueue Workload
 	QueueName        string // Kueue LocalQueue (kueue.x-k8s.io/queue-name)
+	Priority         int    // Scheduling priority (higher value may preempt strictly lower priority)
+	PDBGroup         string // Optional PodDisruptionBudget workload group identifier
 }
 
 // PodScheduleDecision records the chosen physical GPU(s) and container AllocationSpec for a Pod.
@@ -45,6 +49,9 @@ type PodScheduleDecision struct {
 	ComputePctPerGPU int            `json:"compute_pct_per_gpu"`
 	Policy           string         `json:"policy"`
 	GangGroup        string         `json:"gang_group,omitempty"`
+	Priority         int            `json:"priority,omitempty"`
+	PDBGroup         string         `json:"pdb_group,omitempty"`
+	SHMPath          string         `json:"shm_path,omitempty"`
 	Spec             AllocationSpec `json:"spec"`
 }
 
@@ -59,12 +66,16 @@ type gpuReservationState struct {
 
 // Scheduler performs arbitrary-MB / Compute-% card selection (binpack, spread, NVLink/NUMA topology)
 // and atomic all-or-nothing gang scheduling for Volcano PodGroups and Kueue Workloads.
+const DefaultSHMDir = "/dev/shm"
+
 type Scheduler struct {
 	mu           sync.RWMutex
 	gpus         map[int]*gpuReservationState
 	orderedIdxs  []int
 	hostShimPath string
+	shmDir       string
 	pods         map[string]PodScheduleDecision
+	reqs         map[string]PodGPURequest
 }
 
 // NewScheduler initializes a node/cluster GPU scheduler from discovered physical GPUs.
@@ -78,7 +89,9 @@ func NewScheduler(gpus []PhysicalGPU, reserveHeadroomMB uint64, hostShimPath str
 	s := &Scheduler{
 		gpus:         make(map[int]*gpuReservationState, len(gpus)),
 		hostShimPath: hostShimPath,
+		shmDir:       DefaultSHMDir,
 		pods:         map[string]PodScheduleDecision{},
+		reqs:         map[string]PodGPURequest{},
 	}
 	for _, g := range gpus {
 		if g.TotalMemoryMB <= reserveHeadroomMB {
@@ -291,7 +304,181 @@ func (s *Scheduler) releasePodLocked(podUID string) bool {
 		}
 	}
 	delete(s.pods, podUID)
+	delete(s.reqs, podUID)
 	return true
+}
+
+// SetSHMDir configures the directory where per-pod open-vgpu-*.shm shared memory files are tracked and reaped.
+func (s *Scheduler) SetSHMDir(dir string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if dir == "" {
+		s.shmDir = DefaultSHMDir
+	} else {
+		s.shmDir = dir
+	}
+}
+
+// SHMDir returns the configured shared memory state directory.
+func (s *Scheduler) SHMDir() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.shmDir == "" {
+		return DefaultSHMDir
+	}
+	return s.shmDir
+}
+
+// ReleasePodAndCleanup releases a pod's GPU reservations and removes its owned open-vgpu SHM file if present.
+func (s *Scheduler) ReleasePodAndCleanup(podUID string) (bool, bool, error) {
+	s.mu.Lock()
+	dec, ok := s.pods[podUID]
+	if !ok {
+		s.mu.Unlock()
+		return false, false, nil
+	}
+	s.releasePodLocked(podUID)
+	s.mu.Unlock()
+
+	if dec.SHMPath == "" {
+		return true, false, nil
+	}
+	err := os.Remove(dec.SHMPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return true, false, nil
+	}
+	if err != nil {
+		return true, false, fmt.Errorf("remove shm %s: %w", dec.SHMPath, err)
+	}
+	return true, true, nil
+}
+
+// ReapStaleSHM deletes any open-vgpu-*.shm file in SHMDir not owned by an active pod.
+func (s *Scheduler) ReapStaleSHM() ([]string, error) {
+	s.mu.RLock()
+	dir := s.shmDir
+	if dir == "" {
+		dir = DefaultSHMDir
+	}
+	active := make(map[string]struct{}, len(s.pods))
+	for _, dec := range s.pods {
+		if dec.SHMPath != "" {
+			active[filepath.Clean(dec.SHMPath)] = struct{}{}
+		}
+	}
+	s.mu.RUnlock()
+
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("scan shm dir %s: %w", dir, err)
+	}
+	var removed []string
+	for _, ent := range entries {
+		name := ent.Name()
+		if ent.IsDir() || !strings.HasPrefix(name, "open-vgpu-") || !strings.HasSuffix(name, ".shm") {
+			continue
+		}
+		full := filepath.Clean(filepath.Join(dir, name))
+		if _, live := active[full]; live {
+			continue
+		}
+		if err := os.Remove(full); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return removed, fmt.Errorf("remove stale shm %s: %w", full, err)
+		}
+		removed = append(removed, name)
+	}
+	sort.Strings(removed)
+	return removed, nil
+}
+
+// PodRequest returns the original PodGPURequest for an active pod if present.
+func (s *Scheduler) PodRequest(podUID string) (PodGPURequest, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	r, ok := s.reqs[podUID]
+	return r, ok
+}
+
+// PreemptAndSchedule schedules req directly if capacity allows, or atomically preempts the minimal set
+// of strictly lower-priority pods whose release unlocks sufficient VRAM & compute capacity.
+// canEvict (optional) may reject evicting a victim (for example, to enforce a PodDisruptionBudget).
+func (s *Scheduler) PreemptAndSchedule(req PodGPURequest, canEvict func(PodScheduleDecision) bool) (PodScheduleDecision, []PodScheduleDecision, error) {
+	s.mu.Lock()
+	if dec, err := s.schedulePodLocked(req); err == nil {
+		s.mu.Unlock()
+		return dec, nil, nil
+	}
+
+	// Collect strictly lower-priority candidates sorted lowest-priority first, smallest disruption first.
+	candidates := make([]PodScheduleDecision, 0, len(s.pods))
+	for _, dec := range s.pods {
+		if dec.Priority < req.Priority {
+			candidates = append(candidates, dec)
+		}
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].Priority != candidates[j].Priority {
+			return candidates[i].Priority < candidates[j].Priority
+		}
+		if len(candidates[i].GPUIndices) != len(candidates[j].GPUIndices) {
+			return len(candidates[i].GPUIndices) < len(candidates[j].GPUIndices)
+		}
+		return candidates[i].PodUID < candidates[j].PodUID
+	})
+
+	// Snapshot GPU and pod state for atomic rollback if preemption cannot satisfy req.
+	type gpuSnap struct {
+		reservedMB     uint64
+		reservedCores  int
+		activePodCount int
+	}
+	snapGPUs := make(map[int]gpuSnap, len(s.gpus))
+	for idx, st := range s.gpus {
+		snapGPUs[idx] = gpuSnap{st.reservedMB, st.reservedCores, st.activePodCount}
+	}
+	snapPods := make(map[string]PodScheduleDecision, len(s.pods))
+	for k, v := range s.pods {
+		snapPods[k] = v
+	}
+	snapReqs := make(map[string]PodGPURequest, len(s.reqs))
+	for k, v := range s.reqs {
+		snapReqs[k] = v
+	}
+
+	restore := func() {
+		for idx, gs := range snapGPUs {
+			s.gpus[idx].reservedMB = gs.reservedMB
+			s.gpus[idx].reservedCores = gs.reservedCores
+			s.gpus[idx].activePodCount = gs.activePodCount
+		}
+		s.pods = snapPods
+		s.reqs = snapReqs
+	}
+
+	var victims []PodScheduleDecision
+	for _, cand := range candidates {
+		if canEvict != nil && !canEvict(cand) {
+			continue
+		}
+		s.releasePodLocked(cand.PodUID)
+		victims = append(victims, cand)
+		if dec, err := s.schedulePodLocked(req); err == nil {
+			s.mu.Unlock()
+			for _, v := range victims {
+				if v.SHMPath != "" {
+					_ = os.Remove(v.SHMPath)
+				}
+			}
+			return dec, victims, nil
+		}
+	}
+
+	restore()
+	s.mu.Unlock()
+	return PodScheduleDecision{}, nil, fmt.Errorf("preemption failed for pod %q (priority=%d): insufficient preemptible capacity", req.PodUID, req.Priority)
 }
 
 func (s *Scheduler) schedulePodLocked(req PodGPURequest) (PodScheduleDecision, error) {
@@ -447,10 +634,15 @@ func (s *Scheduler) schedulePodLocked(req PodGPURequest) (PodScheduleDecision, e
 		}
 		return '-'
 	}, req.PodUID)
+	shmDir := s.shmDir
+	if shmDir == "" {
+		shmDir = DefaultSHMDir
+	}
+	shmPath := filepath.Join(shmDir, "open-vgpu-"+safeID+".shm")
 	env := map[string]string{
 		"LD_PRELOAD":             DefaultContainerShimPath,
 		"VGPU_NAME":              safeID,
-		"VGPU_SHARED":            "/dev/shm/open-vgpu-" + safeID + ".shm",
+		"VGPU_SHARED":            shmPath,
 		"CUDA_VISIBLE_DEVICES":   vis,
 		"NVIDIA_VISIBLE_DEVICES": vis,
 	}
@@ -478,6 +670,9 @@ func (s *Scheduler) schedulePodLocked(req PodGPURequest) (PodScheduleDecision, e
 		ComputePctPerGPU: req.ComputePctPerGPU,
 		Policy:           string(req.Policy),
 		GangGroup:        req.GangGroup,
+		Priority:         req.Priority,
+		PDBGroup:         req.PDBGroup,
+		SHMPath:          shmPath,
 		Spec: AllocationSpec{
 			Env: env,
 			Mounts: []MountSpec{
@@ -487,6 +682,7 @@ func (s *Scheduler) schedulePodLocked(req PodGPURequest) (PodScheduleDecision, e
 		},
 	}
 	s.pods[req.PodUID] = dec
+	s.reqs[req.PodUID] = req
 	return dec, nil
 }
 

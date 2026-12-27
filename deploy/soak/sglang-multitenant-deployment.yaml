@@ -1,0 +1,258 @@
+# Multi-tenant SGLang serving topology on shared NVIDIA GPUs using open-vgpu fractional slices.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: open-vgpu-soak
+  labels:
+    app.kubernetes.io/part-of: open-vgpu
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: sglang-interactive-pdb
+  namespace: open-vgpu-soak
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: sglang-interactive
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sglang-interactive
+  namespace: open-vgpu-soak
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: sglang-interactive
+  template:
+    metadata:
+      labels:
+        app: sglang-interactive
+        open-vgpu.ai/tenant: interactive
+      annotations:
+        open-vgpu.ai/gpumem: "24576"
+        open-vgpu.ai/gpucores: "50"
+        open-vgpu.ai/scheduler-policy: spread
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+      containers:
+        - name: sglang
+          image: lmsysorg/sglang@sha256:f7876bef696ccf9cf75a2bf7ccb82970f5fac577f082fb8ca95c9a59d2160eb5
+          command: ["python3", "-m", "sglang.launch_server"]
+          args:
+            - "--model-path=Qwen/Qwen2.5-1.5B-Instruct"
+            - "--host=0.0.0.0"
+            - "--port=8000"
+            - "--mem-fraction-static=0.78"
+            - "--context-length=4096"
+          ports:
+            - name: http
+              containerPort: 8000
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "2"
+              memory: 8Gi
+              open-vgpu.ai/gpu: "1"
+            limits:
+              cpu: "4"
+              memory: 16Gi
+              open-vgpu.ai/gpu: "1"
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: shm
+              mountPath: /dev/shm
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sglang-interactive
+  namespace: open-vgpu-soak
+spec:
+  selector:
+    app: sglang-interactive
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sglang-batch
+  namespace: open-vgpu-soak
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: sglang-batch
+  template:
+    metadata:
+      labels:
+        app: sglang-batch
+        open-vgpu.ai/tenant: batch
+      annotations:
+        open-vgpu.ai/gpumem: "32768"
+        open-vgpu.ai/gpucores: "40"
+        open-vgpu.ai/scheduler-policy: binpack
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+      containers:
+        - name: sglang
+          image: lmsysorg/sglang@sha256:f7876bef696ccf9cf75a2bf7ccb82970f5fac577f082fb8ca95c9a59d2160eb5
+          command: ["python3", "-m", "sglang.launch_server"]
+          args:
+            - "--model-path=Qwen/Qwen2.5-1.5B-Instruct"
+            - "--host=0.0.0.0"
+            - "--port=8000"
+            - "--mem-fraction-static=0.80"
+            - "--context-length=4096"
+          ports:
+            - name: http
+              containerPort: 8000
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "2"
+              memory: 8Gi
+              open-vgpu.ai/gpu: "1"
+            limits:
+              cpu: "4"
+              memory: 16Gi
+              open-vgpu.ai/gpu: "1"
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: shm
+              mountPath: /dev/shm
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sglang-batch
+  namespace: open-vgpu-soak
+spec:
+  selector:
+    app: sglang-batch
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sglang-adversarial
+  namespace: open-vgpu-soak
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: sglang-adversarial
+  template:
+    metadata:
+      labels:
+        app: sglang-adversarial
+        open-vgpu.ai/tenant: adversarial
+      annotations:
+        open-vgpu.ai/gpumem: "8192"
+        open-vgpu.ai/gpucores: "10"
+        open-vgpu.ai/scheduler-policy: binpack
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+      containers:
+        - name: sglang
+          image: lmsysorg/sglang@sha256:f7876bef696ccf9cf75a2bf7ccb82970f5fac577f082fb8ca95c9a59d2160eb5
+          command: ["python3", "-m", "sglang.launch_server"]
+          args:
+            - "--model-path=Qwen/Qwen2.5-1.5B-Instruct"
+            - "--host=0.0.0.0"
+            - "--port=8000"
+            - "--mem-fraction-static=0.72"
+            - "--context-length=2048"
+          ports:
+            - name: http
+              containerPort: 8000
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "1"
+              memory: 4Gi
+              open-vgpu.ai/gpu: "1"
+            limits:
+              cpu: "2"
+              memory: 8Gi
+              open-vgpu.ai/gpu: "1"
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: shm
+              mountPath: /dev/shm
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sglang-adversarial
+  namespace: open-vgpu-soak
+spec:
+  selector:
+    app: sglang-adversarial
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http

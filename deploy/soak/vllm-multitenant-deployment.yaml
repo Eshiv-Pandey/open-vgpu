@@ -1,0 +1,264 @@
+# Multi-tenant vLLM serving topology on shared NVIDIA GPUs using open-vgpu fractional slices:
+#   - vllm-interactive : low-latency tenant (24 GiB VRAM, 50% SM quota, PDB minAvailable=1)
+#   - vllm-batch       : high-throughput batch tenant (32 GiB VRAM, 40% SM quota)
+#   - vllm-adversarial : strict-cap fault-injection slice (8 GiB VRAM, 10% SM quota)
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: open-vgpu-soak
+  labels:
+    app.kubernetes.io/part-of: open-vgpu
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: vllm-interactive-pdb
+  namespace: open-vgpu-soak
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: vllm-interactive
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-interactive
+  namespace: open-vgpu-soak
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: vllm-interactive
+  template:
+    metadata:
+      labels:
+        app: vllm-interactive
+        open-vgpu.ai/tenant: interactive
+      annotations:
+        open-vgpu.ai/gpumem: "24576"
+        open-vgpu.ai/gpucores: "50"
+        open-vgpu.ai/scheduler-policy: spread
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai@sha256:5f5e535216848d0c52159c8c13a0af04be5f6fe1a84e79914300610796f76d40
+          args:
+            - "--model=Qwen/Qwen2.5-1.5B-Instruct"
+            - "--host=0.0.0.0"
+            - "--port=8000"
+            - "--gpu-memory-utilization=0.80"
+            - "--max-model-len=4096"
+          ports:
+            - name: http
+              containerPort: 8000
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "2"
+              memory: 8Gi
+              open-vgpu.ai/gpu: "1"
+            limits:
+              cpu: "4"
+              memory: 16Gi
+              open-vgpu.ai/gpu: "1"
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: shm
+              mountPath: /dev/shm
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-interactive
+  namespace: open-vgpu-soak
+spec:
+  selector:
+    app: vllm-interactive
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-batch
+  namespace: open-vgpu-soak
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: vllm-batch
+  template:
+    metadata:
+      labels:
+        app: vllm-batch
+        open-vgpu.ai/tenant: batch
+      annotations:
+        open-vgpu.ai/gpumem: "32768"
+        open-vgpu.ai/gpucores: "40"
+        open-vgpu.ai/scheduler-policy: binpack
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai@sha256:5f5e535216848d0c52159c8c13a0af04be5f6fe1a84e79914300610796f76d40
+          args:
+            - "--model=Qwen/Qwen2.5-1.5B-Instruct"
+            - "--host=0.0.0.0"
+            - "--port=8000"
+            - "--gpu-memory-utilization=0.82"
+            - "--max-model-len=4096"
+          ports:
+            - name: http
+              containerPort: 8000
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "2"
+              memory: 8Gi
+              open-vgpu.ai/gpu: "1"
+            limits:
+              cpu: "4"
+              memory: 16Gi
+              open-vgpu.ai/gpu: "1"
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: shm
+              mountPath: /dev/shm
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-batch
+  namespace: open-vgpu-soak
+spec:
+  selector:
+    app: vllm-batch
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-adversarial
+  namespace: open-vgpu-soak
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: vllm-adversarial
+  template:
+    metadata:
+      labels:
+        app: vllm-adversarial
+        open-vgpu.ai/tenant: adversarial
+      annotations:
+        open-vgpu.ai/gpumem: "8192"
+        open-vgpu.ai/gpucores: "10"
+        open-vgpu.ai/scheduler-policy: binpack
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai@sha256:5f5e535216848d0c52159c8c13a0af04be5f6fe1a84e79914300610796f76d40
+          args:
+            - "--model=Qwen/Qwen2.5-1.5B-Instruct"
+            - "--host=0.0.0.0"
+            - "--port=8000"
+            - "--gpu-memory-utilization=0.75"
+            - "--max-model-len=2048"
+          ports:
+            - name: http
+              containerPort: 8000
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "1"
+              memory: 4Gi
+              open-vgpu.ai/gpu: "1"
+            limits:
+              cpu: "2"
+              memory: 8Gi
+              open-vgpu.ai/gpu: "1"
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: shm
+              mountPath: /dev/shm
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-adversarial
+  namespace: open-vgpu-soak
+spec:
+  selector:
+    app: vllm-adversarial
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http

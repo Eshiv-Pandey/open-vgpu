@@ -1,0 +1,527 @@
+name: Release Signed OCI Images & Helm Chart (GHCR)
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/release-oci.yml"
+      - "integrations/k8s-device-plugin/Dockerfile"
+      - "integrations/k8s-device-plugin/**"
+      - "deploy/docker/**"
+      - "charts/open-vgpu/**"
+      - "shim/**"
+      - "src/**"
+      - "scripts/soak/**"
+      - "pyproject.toml"
+      - "build_backend.py"
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Push signed OCI images & Helm chart to GHCR (false = dry-run validation)"
+        required: false
+        type: boolean
+        default: false
+      version:
+        description: "Optional SemVer release override (defaults to tag or Chart.yaml version)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: open-vgpu-release-oci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY: ghcr.io
+  OCI_BASE: ghcr.io/nodus-compute/open-vgpu
+  HELM_VERSION: v3.19.0
+  KUBECONFORM_VERSION: v0.8.0
+
+jobs:
+  prepare:
+    name: Prepare release metadata & boundary check
+    runs-on: ubuntu-24.04
+    outputs:
+      publish: ${{ steps.meta.outputs.publish }}
+      version: ${{ steps.meta.outputs.version }}
+      chart_version: ${{ steps.meta.outputs.chart_version }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Open-Core Apache-2.0 boundary
+        run: python3 tools/check_opencore_boundary.py
+      - name: Compute release mode and SemVer version
+        id: meta
+        shell: bash
+        env:
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          short_sha="${GITHUB_SHA::12}"
+          chart_ver=$(awk '/^version:/ {print $2}' charts/open-vgpu/Chart.yaml | tr -d "\"'" )
+          publish="false"
+          version="$chart_ver"
+
+          if [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF" == refs/tags/v* ]]; then
+            publish="true"
+            version="${GITHUB_REF_NAME#v}"
+          elif [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ "${INPUT_PUBLISH:-false}" == "true" ]]; then
+              publish="true"
+            fi
+            if [[ -n "${INPUT_VERSION:-}" ]]; then
+              version="${INPUT_VERSION#v}"
+            fi
+          fi
+
+          if [[ "$publish" == "false" ]]; then
+            chart_version="${version}-ci.${short_sha}"
+          else
+            chart_version="$version"
+          fi
+
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "chart_version=$chart_version" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$short_sha" >> "$GITHUB_OUTPUT"
+          echo "mode=$([ "$publish" = "true" ] && echo publish || echo dry-run) version=$version chart_version=$chart_version"
+
+  build-images:
+    name: Build, SBOM & Sign (${{ matrix.component }})
+    needs: prepare
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: runtime
+            dockerfile: deploy/docker/Dockerfile.runtime
+            target: runtime
+            image: ghcr.io/nodus-compute/open-vgpu/runtime
+            alias_image: ghcr.io/nodus-compute/open-vgpu
+          - component: interposer
+            dockerfile: integrations/k8s-device-plugin/Dockerfile
+            target: interposer
+            image: ghcr.io/nodus-compute/open-vgpu/interposer
+            alias_image: ""
+          - component: dra-driver
+            dockerfile: integrations/k8s-device-plugin/Dockerfile
+            target: dra-driver
+            image: ghcr.io/nodus-compute/open-vgpu/dra-driver
+            alias_image: ""
+          - component: k8s-plugin
+            dockerfile: integrations/k8s-device-plugin/Dockerfile
+            target: k8s-plugin
+            image: ghcr.io/nodus-compute/open-vgpu/k8s-plugin
+            alias_image: ghcr.io/nodus-compute/open-vgpu-k8s-plugin
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU (multi-arch publish)
+        if: needs.prepare.outputs.publish == 'true'
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v3
+        with:
+          cosign-release: v2.4.3
+
+      - name: Install Syft (SPDX SBOM generator)
+        uses: anchore/sbom-action/download-syft@v0
+
+      - name: Log in to GHCR
+        if: needs.prepare.outputs.publish == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare image tags & OCI labels
+        id: tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          ver="${{ needs.prepare.outputs.version }}"
+          sha="${{ needs.prepare.outputs.short_sha }}"
+          img="${{ matrix.image }}"
+          alias_img="${{ matrix.alias_image }}"
+
+          tags=()
+          tags+=("${img}:${ver}")
+          tags+=("${img}:sha-${sha}")
+          if [[ "${{ needs.prepare.outputs.publish }}" == "true" && "$ver" != *-* ]]; then
+            tags+=("${img}:latest")
+          fi
+          if [[ -n "$alias_img" ]]; then
+            tags+=("${alias_img}:${ver}")
+            tags+=("${alias_img}:sha-${sha}")
+            if [[ "${{ needs.prepare.outputs.publish }}" == "true" && "$ver" != *-* ]]; then
+              tags+=("${alias_img}:latest")
+            fi
+          fi
+          {
+            echo "tags<<EOF"
+            printf '%s\n' "${tags[@]}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build OCI image (dry-run validation)
+        if: needs.prepare.outputs.publish != 'true'
+        id: build_dry
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
+          platforms: linux/amd64
+          push: false
+          provenance: false
+          sbom: false
+          outputs: type=oci,dest=artifacts/${{ matrix.component }}.oci.tar
+          build-args: |
+            VERSION=${{ needs.prepare.outputs.version }}
+            REVISION=${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Build & Push multi-arch OCI image (GHCR publish)
+        if: needs.prepare.outputs.publish == 'true'
+        id: build_push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ steps.tags.outputs.tags }}
+          build-args: |
+            VERSION=${{ needs.prepare.outputs.version }}
+            REVISION=${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Generate & validate SPDX 2.3 SBOM
+        id: sbom
+        shell: bash
+        run: |
+          set -euo pipefail
+          comp="${{ matrix.component }}"
+          sbom_path="artifacts/${comp}.spdx.json"
+          if [[ "${{ needs.prepare.outputs.publish }}" == "true" ]]; then
+            digest="${{ steps.build_push.outputs.digest }}"
+            syft "registry:${{ matrix.image }}@${digest}" -o "spdx-json=${sbom_path}"
+          else
+            digest="sha256:$(sha256sum "artifacts/${comp}.oci.tar" | awk '{print $1}')"
+            syft "oci-archive:artifacts/${comp}.oci.tar" -o "spdx-json=${sbom_path}"
+          fi
+          sbom_sha=$(sha256sum "$sbom_path" | awk '{print $1}')
+          python3 - "$sbom_path" "$comp" "$digest" "$sbom_sha" "${{ matrix.image }}" "${{ needs.prepare.outputs.publish }}" <<'PY'
+          import json, sys
+          sbom_path, comp, digest, sbom_sha, image, publish = sys.argv[1:7]
+          doc = json.load(open(sbom_path, encoding="utf-8"))
+          assert str(doc.get("spdxVersion", "")).startswith("SPDX-"), f"invalid spdxVersion: {doc.get('spdxVersion')}"
+          assert doc.get("SPDXID") == "SPDXRef-DOCUMENT", "missing SPDXRef-DOCUMENT"
+          pkgs = doc.get("packages", [])
+          assert isinstance(pkgs, list) and len(pkgs) > 0, f"empty SPDX package list for {comp}"
+          manifest = {
+              "component": comp,
+              "image": image,
+              "digest": digest,
+              "published": publish == "true",
+              "spdx_version": doc["spdxVersion"],
+              "spdx_package_count": len(pkgs),
+              "spdx_sha256": sbom_sha,
+          }
+          with open(f"artifacts/{comp}.manifest.json", "w", encoding="utf-8") as fh:
+              json.dump(manifest, fh, indent=2, sort_keys=True)
+          print(json.dumps(manifest))
+          PY
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Verify Cosign CLI ready (dry-run)
+        if: needs.prepare.outputs.publish != 'true'
+        run: cosign version
+
+      - name: Sign OCI image & attest SPDX SBOM with Cosign keyless OIDC
+        if: needs.prepare.outputs.publish == 'true'
+        env:
+          COSIGN_EXPERIMENTAL: "1"
+        run: |
+          set -euo pipefail
+          digest="${{ steps.build_push.outputs.digest }}"
+          sbom_path="artifacts/${{ matrix.component }}.spdx.json"
+          targets=("${{ matrix.image }}")
+          if [[ -n "${{ matrix.alias_image }}" ]]; then
+            targets+=("${{ matrix.alias_image }}")
+          fi
+          for img in "${targets[@]}"; do
+            ref="${img}@${digest}"
+            cosign sign --yes "$ref"
+            cosign attest --yes --type spdxjson --predicate "$sbom_path" "$ref"
+          done
+
+      - name: Create SLSA Build Provenance attestation (primary image)
+        if: needs.prepare.outputs.publish == 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ matrix.image }}
+          subject-digest: ${{ steps.build_push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Create SLSA Build Provenance attestation (alias image)
+        if: needs.prepare.outputs.publish == 'true' && matrix.alias_image != ''
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ matrix.alias_image }}
+          subject-digest: ${{ steps.build_push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Upload SPDX SBOM & build manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: oci-${{ matrix.component }}-${{ needs.prepare.outputs.short_sha }}
+          path: |
+            artifacts/${{ matrix.component }}.spdx.json
+            artifacts/${{ matrix.component }}.manifest.json
+          if-no-files-found: error
+          retention-days: 14
+
+  helm-oci:
+    name: Lint, Package, SBOM & Sign OCI Helm Chart
+    needs: prepare
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v3
+        with:
+          cosign-release: v2.4.3
+
+      - name: Install Syft (SPDX SBOM generator)
+        uses: anchore/sbom-action/download-syft@v0
+
+      - name: Install pinned Helm & kubeconform
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/helm-release.XXXXXX")"
+          curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" | tar -xz -C "$BIN_DIR" --strip-components=1 linux-amd64/helm
+          curl -fsSL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" | tar -xz -C "$BIN_DIR" kubeconform
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+          "$BIN_DIR/helm" version
+          "$BIN_DIR/kubeconform" -v
+
+      - name: Lint & validate Helm chart enterprise matrix
+        shell: bash
+        run: |
+          set -euo pipefail
+          helm lint --strict charts/open-vgpu
+          helm template open-vgpu charts/open-vgpu --namespace kube-system | kubeconform -strict -summary -verbose
+          AIRGAP=$(helm template open-vgpu charts/open-vgpu --namespace kube-system \
+            --set global.imageRegistry=airgap.corp.internal:5000 \
+            --set 'global.imagePullSecrets[0].name=corp-regcred' \
+            --set image.digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+            --set initImage.repository=nodus-compute/open-vgpu/interposer \
+            --set initImage.digest=sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210)
+          echo "$AIRGAP" | kubeconform -strict -summary
+          if echo "$AIRGAP" | grep -q "ghcr\.io"; then
+            echo "ERROR: ghcr.io leaked despite air-gapped registry override" >&2
+            exit 1
+          fi
+          helm template open-vgpu charts/open-vgpu --namespace kube-system \
+            --set slicesPerGPU=8 \
+            --set webhook.enabled=true \
+            --set dra.enabled=true \
+            --set metrics.enabled=true \
+            --set podDisruptionBudget.enabled=true \
+            --set cleanup.enabled=true | kubeconform -strict -summary -kubernetes-version 1.32.0
+
+      - name: Package OCI Helm chart & generate SPDX 2.3 SBOM
+        id: pkg
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-charts
+          chart_ver="${{ needs.prepare.outputs.chart_version }}"
+          app_ver="${{ needs.prepare.outputs.version }}"
+          helm package charts/open-vgpu --version "$chart_ver" --app-version "$app_ver" -d dist-charts
+          tgz=$(ls -1 dist-charts/open-vgpu-*.tgz | head -n 1)
+          tgz_sha=$(sha256sum "$tgz" | awk '{print $1}')
+          syft "dir:charts/open-vgpu" -o "spdx-json=dist-charts/helm-chart.spdx.json"
+          sbom_sha=$(sha256sum dist-charts/helm-chart.spdx.json | awk '{print $1}')
+          python3 - dist-charts/helm-chart.spdx.json "$tgz" "$tgz_sha" "$sbom_sha" "$chart_ver" "${{ needs.prepare.outputs.publish }}" <<'PY'
+          import json, sys
+          sbom_path, tgz, tgz_sha, sbom_sha, chart_ver, publish = sys.argv[1:7]
+          doc = json.load(open(sbom_path, encoding="utf-8"))
+          assert str(doc.get("spdxVersion", "")).startswith("SPDX-"), f"invalid spdxVersion: {doc.get('spdxVersion')}"
+          assert doc.get("SPDXID") == "SPDXRef-DOCUMENT", "missing SPDXRef-DOCUMENT"
+          manifest = {
+              "component": "helm-chart",
+              "chart_file": tgz,
+              "chart_version": chart_ver,
+              "digest": f"sha256:{tgz_sha}",
+              "published": publish == "true",
+              "oci_repositories": [
+                  "oci://ghcr.io/nodus-compute/open-vgpu/charts/open-vgpu",
+                  "oci://ghcr.io/nodus-compute/charts/open-vgpu",
+              ],
+              "spdx_version": doc["spdxVersion"],
+              "spdx_sha256": sbom_sha,
+          }
+          with open("dist-charts/helm-chart.manifest.json", "w", encoding="utf-8") as fh:
+              json.dump(manifest, fh, indent=2, sort_keys=True)
+          print(json.dumps(manifest))
+          PY
+          echo "tgz=$tgz" >> "$GITHUB_OUTPUT"
+
+      - name: Push & Cosign-sign OCI Helm chart to GHCR
+        if: needs.prepare.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COSIGN_EXPERIMENTAL: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | helm registry login ghcr.io --username "${{ github.actor }}" --password-stdin
+          tgz="${{ steps.pkg.outputs.tgz }}"
+          for repo in "oci://ghcr.io/nodus-compute/open-vgpu/charts" "oci://ghcr.io/nodus-compute/charts"; do
+            out=$(helm push "$tgz" "$repo" 2>&1)
+            echo "$out"
+            digest=$(echo "$out" | awk '/Digest:/ {print $2}' | tr -d '\r')
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "ERROR: failed to parse OCI Helm chart digest for $repo" >&2
+              exit 1
+            fi
+            ref="${repo#oci://}/open-vgpu@${digest}"
+            cosign sign --yes "$ref"
+            cosign attest --yes --type spdxjson --predicate dist-charts/helm-chart.spdx.json "$ref"
+          done
+
+      - name: Create SLSA Build Provenance attestation for Helm chart archive
+        if: needs.prepare.outputs.publish == 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ steps.pkg.outputs.tgz }}
+
+      - name: Upload packaged Helm chart & SPDX SBOM
+        uses: actions/upload-artifact@v4
+        with:
+          name: oci-helm-chart-${{ needs.prepare.outputs.short_sha }}
+          path: |
+            dist-charts/open-vgpu-*.tgz
+            dist-charts/helm-chart.spdx.json
+            dist-charts/helm-chart.manifest.json
+          if-no-files-found: error
+          retention-days: 14
+
+  release-summary:
+    name: Assemble Release Manifest & Verification Summary
+    needs: [prepare, build-images, helm-oci]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: bundle
+          pattern: oci-*-${{ needs.prepare.outputs.short_sha }}
+          merge-multiple: true
+      - name: Verify complete SPDX SBOM bundle & emit release-manifest.json
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          CHART_VERSION: ${{ needs.prepare.outputs.chart_version }}
+          PUBLISH_MODE: ${{ needs.prepare.outputs.publish }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, pathlib
+
+          bundle = pathlib.Path("bundle")
+          expected = ["runtime", "interposer", "dra-driver", "k8s-plugin", "helm-chart"]
+          entries = {}
+          for comp in expected:
+              mpath = bundle / f"{comp}.manifest.json"
+              spath = bundle / f"{comp}.spdx.json"
+              assert mpath.is_file(), f"missing manifest for {comp}"
+              assert spath.is_file(), f"missing SPDX SBOM for {comp}"
+              entries[comp] = json.loads(mpath.read_text(encoding="utf-8"))
+
+          summary = {
+              "repository": os.environ["GITHUB_REPOSITORY"],
+              "commit": os.environ["GITHUB_SHA"],
+              "version": os.environ["RELEASE_VERSION"],
+              "chart_version": os.environ["CHART_VERSION"],
+              "mode": "publish" if os.environ["PUBLISH_MODE"] == "true" else "dry-run",
+              "artifacts": entries,
+          }
+          pathlib.Path("bundle/release-manifest.json").write_text(
+              json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+          )
+
+          lines = [
+              "## open-vgpu Signed OCI Release Verification",
+              "",
+              f"- **Mode:** `{summary['mode']}`",
+              f"- **Version:** `{summary['version']}` (Helm chart: `{summary['chart_version']}`)",
+              f"- **Commit:** `{summary['commit']}`",
+              "",
+              "| Component | Digest | SPDX | Published |",
+              "| --- | --- | --- | --- |",
+          ]
+          for comp in expected:
+              e = entries[comp]
+              lines.append(
+                  f"| `{comp}` | `{e['digest'][:24]}...` | `{e['spdx_version']}` | `{e['published']}` |"
+              )
+          lines += [
+              "",
+              "### Enterprise Verification Commands",
+              "```bash",
+              "cosign verify ghcr.io/nodus-compute/open-vgpu/k8s-plugin:<tag> \\",
+              "  --certificate-oidc-issuer https://token.actions.githubusercontent.com \\",
+              r"  --certificate-identity-regexp 'https://github.com/nodus-compute/open-vgpu/.github/workflows/release-oci.yml@.*'",
+              "gh attestation verify oci://ghcr.io/nodus-compute/open-vgpu/k8s-plugin:<tag> --owner nodus-compute",
+              "```",
+          ]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n")
+          print("RELEASE_MANIFEST_VERIFIED")
+          PY
+      - name: Upload consolidated release manifest & SBOM bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: open-vgpu-oci-release-bundle-${{ needs.prepare.outputs.short_sha }}
+          path: bundle/
+          if-no-files-found: error
+          retention-days: 30

@@ -1,8 +1,54 @@
-# Default values for open-vgpu Kubernetes Device Plugin.
+# Default values for open-vgpu Kubernetes Device Plugin, Mutating Webhook & DRA driver.
+
+global:
+  # Air-gapped / private enterprise registry override (e.g. "registry.internal.corp:5000").
+  # When non-empty, overrides the registry host for ALL images rendered by this chart.
+  imageRegistry: ""
+  # Global imagePullSecrets merged into every Pod/DaemonSet/Job rendered by this chart.
+  imagePullSecrets: []
+
 image:
-  repository: ghcr.io/nodus-compute/open-vgpu-k8s-plugin
+  # Registry host (overridden by global.imageRegistry when set).
+  registry: ghcr.io
+  # Repository path (also accepts a legacy registry-qualified path such as
+  # "ghcr.io/nodus-compute/open-vgpu-k8s-plugin", which is normalized automatically).
+  repository: nodus-compute/open-vgpu-k8s-plugin
   tag: "0.3.2"
+  # Optional immutable SHA-256 digest (e.g. "sha256:0123...").
+  # When non-empty, takes precedence over tag and renders "<repo>@<digest>".
+  digest: ""
   pullPolicy: IfNotPresent
+
+# Optional dedicated image override for the install-shim initContainer
+# (e.g. repository: nodus-compute/open-vgpu/interposer with an immutable digest).
+# When repository is empty, inherits the main image configuration above.
+initImage:
+  registry: ""
+  repository: ""
+  tag: ""
+  digest: ""
+  pullPolicy: ""
+
+# Additional chart-local imagePullSecrets (e.g. [{name: corp-regcred}]).
+imagePullSecrets: []
+
+# Clean DaemonSet rolling update strategy for zero-downtime GPU node upgrades.
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 1
+    # Optional maxSurge (only rendered when non-empty/non-zero; requires maxUnavailable=0 on K8s >=1.22).
+    maxSurge: ""
+
+minReadySeconds: 5
+revisionHistoryLimit: 10
+terminationGracePeriodSeconds: 30
+
+# PodDisruptionBudget protecting open-vgpu plugin / webhook pods during voluntary node disruptions.
+podDisruptionBudget:
+  enabled: true
+  maxUnavailable: 1
+  minAvailable: null
 
 # Number of virtual GPU slices advertised per physical GPU (1-16).
 slicesPerGPU: 4
@@ -37,6 +83,11 @@ resources:
 # Default placement policy for arbitrary MB / Compute-% pods ("binpack" or "spread").
 schedulerPolicy: binpack
 
+# Optional Prometheus /metrics, /healthz probes, and read-only /ui operator console listener.
+metrics:
+  enabled: false
+  port: 9402
+
 # Optional MutatingAdmissionWebhook for arbitrary per-Pod MB / Compute-% & drop-in HAMi pods.
 webhook:
   enabled: false
@@ -44,7 +95,28 @@ webhook:
   containerPort: 9443
   caBundle: ""
   tlsSecretName: open-vgpu-webhook-tls
+  failurePolicy: Fail
+  namespaceSelector:
+    matchExpressions:
+      - key: kubernetes.io/metadata.name
+        operator: NotIn
+        values:
+          - kube-system
 
 # Optional Kubernetes 1.32+ Dynamic Resource Allocation (DRA) DeviceClass & ResourceSlice advertisement.
 dra:
   enabled: false
+  apiVersion: resource.k8s.io/v1beta1
+  driverName: gpu.open-vgpu.ai
+  deviceClassName: gpu.open-vgpu.ai
+
+# Optional post-delete Helm hook removing host libopenvgpu.so and stale /dev/shm/open-vgpu-*.shm
+# artifacts on helm uninstall (hook deletes itself cleanly after completion).
+cleanup:
+  enabled: false
+  # Optional explicit list of node names for multi-node deterministic host cleanup.
+  nodeNames: []
+
+# Optional extra volumes and volumeMounts for enterprise CA bundles or custom runtime paths.
+extraVolumes: []
+extraVolumeMounts: []
