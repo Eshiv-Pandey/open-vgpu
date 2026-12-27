@@ -115,6 +115,35 @@ static nodus_os_status_t open_bpf_mmap(const char *bpf_path,
 
     /* Kernel-owned BPF_F_MMAPABLE map MUST be mapped strictly PROT_READ */
     void *base = mmap(NULL, map_len, PROT_READ, MAP_SHARED, fd, 0);
+    if (base == MAP_FAILED && errno == EINVAL) {
+        /*
+         * Linux 6.x bpf_map_mmap() rejects mmap() on O_RDONLY fds for non-frozen
+         * maps. Retry opening without BPF_F_RDONLY (still mapped strictly PROT_READ)
+         * for zero-syscall <10 ns reads; if that fails with EACCES/EPERM for an
+         * unprivileged 0444 tenant, keep the BPF_F_RDONLY fd and use
+         * BPF_MAP_LOOKUP_ELEM (kernel-enforced read-only).
+         */
+        int rw_fd = bpf_obj_get_rw(bpf_path);
+        if (rw_fd >= 0) {
+            void *rw_base = mmap(NULL, map_len, PROT_READ, MAP_SHARED, rw_fd, 0);
+            if (rw_base != MAP_FAILED) {
+                close(fd);
+                fd = rw_fd;
+                base = rw_base;
+            } else {
+                close(rw_fd);
+            }
+        }
+        if (base == MAP_FAILED) {
+            h->backend = NODUS_OS_BACKEND_BPF_LOOKUP;
+            h->gpu_id = gpu_id;
+            h->fd = fd;
+            h->writable = 0;
+            h->map_len = 0;
+            h->map_base = NULL;
+            return NODUS_OS_OK;
+        }
+    }
     if (base == MAP_FAILED) {
         int err = errno;
         close(fd);
@@ -294,7 +323,8 @@ nodus_os_pulse_backend_t nodus_os_pulse_backend(const nodus_os_pulse_handle_t *h
 
 int nodus_os_pulse_is_kernel_backed(const nodus_os_pulse_handle_t *handle)
 {
-    return (handle && handle->backend == NODUS_OS_BACKEND_BPF_MMAP) ? 1 : 0;
+    return (handle && (handle->backend == NODUS_OS_BACKEND_BPF_MMAP ||
+                       handle->backend == NODUS_OS_BACKEND_BPF_LOOKUP)) ? 1 : 0;
 }
 
 const nodus_pulse_line_t *nodus_os_pulse_raw_line(const nodus_os_pulse_handle_t *handle)
@@ -308,7 +338,42 @@ const nodus_pulse_line_t *nodus_os_pulse_raw_line(const nodus_os_pulse_handle_t 
 nodus_os_status_t nodus_os_pulse_read(const nodus_os_pulse_handle_t *handle,
                                       nodus_os_pulse_snapshot_t *out_snap)
 {
-    if (!handle || !handle->map_base || !out_snap)
+    if (!handle || !out_snap)
+        return NODUS_OS_ERR_INVALID;
+
+    if (handle->backend == NODUS_OS_BACKEND_BPF_LOOKUP) {
+        nodus_pulse_line_t line;
+        uint32_t key = handle->gpu_id;
+        memset(&line, 0, sizeof(line));
+        union bpf_attr attr;
+        memset(&attr, 0, sizeof(attr));
+        attr.map_fd = (uint32_t)handle->fd;
+        attr.key = (uint64_t)(uintptr_t)&key;
+        attr.value = (uint64_t)(uintptr_t)&line;
+        if (sys_bpf(BPF_MAP_LOOKUP_ELEM, &attr, sizeof(attr)) != 0)
+            return errno_to_status(errno);
+        out_snap->seq = line.seq;
+        out_snap->prefill_active = line.prefill_active;
+        out_snap->decode_active = line.decode_active;
+        out_snap->ttft_ewma_us = line.ttft_ewma_us;
+        out_snap->tpot_ewma_us = line.tpot_ewma_us;
+        out_snap->ttft_slo_us = line.ttft_slo_us;
+        out_snap->tpot_slo_us = line.tpot_slo_us;
+        out_snap->last_update_ns = line.last_update_ns;
+        out_snap->phase = nodus_derive_phase(line.prefill_active, line.decode_active);
+        out_snap->source_flags = line.reserved[NODUS_PULSE_RSVD_SOURCE_FLAGS];
+        out_snap->inflight_fences = line.reserved[NODUS_PULSE_RSVD_INFLIGHT_FENCES];
+        out_snap->fence_ewma_us = line.reserved[NODUS_PULSE_RSVD_FENCE_EWMA_US];
+        out_snap->fences_completed =
+            ((uint64_t)line.reserved[NODUS_PULSE_RSVD_FENCE_DONE_HI] << 32) |
+            (uint64_t)line.reserved[NODUS_PULSE_RSVD_FENCE_DONE_LO];
+        out_snap->gpu_id = line.reserved[NODUS_PULSE_RSVD_GPU_ID];
+        out_snap->valid = (line.magic == NODUS_PULSE_MAGIC &&
+                           line.version == NODUS_PULSE_ABI_VERSION) ? 1U : 0U;
+        return NODUS_OS_OK;
+    }
+
+    if (!handle->map_base)
         return NODUS_OS_ERR_INVALID;
 
     const nodus_pulse_line_t *line =

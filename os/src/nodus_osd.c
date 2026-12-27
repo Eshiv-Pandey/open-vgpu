@@ -96,6 +96,7 @@ static int cmd_read_pulse(uint32_t gpu_id, const char *path)
     nodus_os_pulse_snapshot_t snap;
     st = nodus_os_pulse_read(h, &snap);
     int kbacked = nodus_os_pulse_is_kernel_backed(h);
+    nodus_os_pulse_backend_t be = nodus_os_pulse_backend(h);
     nodus_os_pulse_close(h, 0);
 
     if (st != NODUS_OS_OK) {
@@ -107,7 +108,7 @@ static int cmd_read_pulse(uint32_t gpu_id, const char *path)
            "ttft_ewma_us=%u tpot_ewma_us=%u tpot_slo_us=%u inflight_fences=%u "
            "fence_ewma_us=%u fences_completed=%llu\n",
            snap.gpu_id,
-           kbacked ? "bpf_mmap_ro" : "shm_or_file",
+           (be == NODUS_OS_BACKEND_BPF_MMAP ? "bpf_mmap_ro" : be == NODUS_OS_BACKEND_BPF_LOOKUP ? "bpf_lookup_ro" : kbacked ? "bpf_ro" : "shm_or_file"),
            snap.valid,
            (unsigned long long)snap.seq,
            snap.phase,
@@ -177,7 +178,10 @@ static int cmd_daemon(const char *bpf_dir, const char *pin_dir, int enable_scx)
         return 1;
     }
 
+    if (strncmp(pin_dir, "/sys/fs/bpf/", 12) == 0)
+        (void)chmod("/sys/fs/bpf", 0755);
     mkdir(pin_dir, 0755);
+    (void)chmod(pin_dir, 0755);
 
     char pulse_path[512], guard_path[512], scx_path[512];
     snprintf(pulse_path, sizeof(pulse_path), "%s/nodus_pulse_kern.bpf.o", bpf_dir);
@@ -232,12 +236,57 @@ static int cmd_daemon(const char *bpf_dir, const char *pin_dir, int enable_scx)
     unlink(pin_quota);
     unlink(pin_rb);
 
+    /* Initialize pulse_map slots with valid ABI header before attaching hooks */
+    if (pulse_map) {
+        int pm_fd = bpf_map__fd(pulse_map);
+        for (uint32_t g = 0; g < NODUS_OS_MAX_GPUS; ++g) {
+            nodus_pulse_line_t init_line;
+            memset(&init_line, 0, sizeof(init_line));
+            init_line.magic = NODUS_PULSE_MAGIC;
+            init_line.version = NODUS_PULSE_ABI_VERSION;
+            init_line.reserved[NODUS_PULSE_RSVD_GPU_ID] = g;
+            init_line.reserved[NODUS_PULSE_RSVD_SOURCE_FLAGS] = NODUS_PULSE_SRC_KERNEL_BPF;
+            (void)bpf_map_update_elem(pm_fd, &g, &init_line, BPF_ANY);
+        }
+    }
+
     if (pulse_map && bpf_map__pin(pulse_map, pin_pulse) == 0)
         chmod(pin_pulse, 0444);
     if (quota_map && bpf_map__pin(quota_map, pin_quota) == 0)
         chmod(pin_quota, 0600);
     if (events_rb && bpf_map__pin(events_rb, pin_rb) == 0)
         chmod(pin_rb, 0600);
+
+    /* Attach loaded BPF programs (tracepoints, kprobes, kretprobes, LSM) */
+    struct bpf_link *links[32];
+    size_t nlinks = 0;
+    struct bpf_object *objs[2] = { pulse_obj, guard_obj };
+    for (size_t oi = 0; oi < 2; ++oi) {
+        struct bpf_program *prog = NULL;
+        bpf_object__for_each_program(prog, objs[oi]) {
+            const char *sec = bpf_program__section_name(prog);
+            const char *pname = bpf_program__name(prog);
+            if (!sec)
+                continue;
+            if (strncmp(sec, "uprobe/", 7) == 0)
+                continue; /* Optional uprobes require explicit target binary path */
+            if (strncmp(sec, "lsm/", 4) == 0 && !caps.has_bpf_lsm) {
+                fprintf(stderr, "nodus-osd: note: BPF LSM inactive in kernel; skipping attach of %s\n", pname);
+                continue;
+            }
+            struct bpf_link *lk = bpf_program__attach(prog);
+            if (libbpf_get_error(lk)) {
+                fprintf(stderr, "nodus-osd: warning: failed to attach %s (%s): %s\n",
+                        pname, sec, strerror((int)-libbpf_get_error(lk)));
+                continue;
+            }
+            if (nlinks < sizeof(links) / sizeof(links[0]))
+                links[nlinks++] = lk;
+            else
+                bpf_link__destroy(lk);
+            fprintf(stdout, "nodus-osd: attached %s (%s)\n", pname, sec);
+        }
+    }
 
     if (enable_scx && caps.has_sched_ext) {
         scx_obj = bpf_object__open_file(scx_path, NULL);
@@ -255,6 +304,20 @@ static int cmd_daemon(const char *bpf_dir, const char *pin_dir, int enable_scx)
                         strerror(errno));
                 bpf_object__close(scx_obj);
                 scx_obj = NULL;
+            } else {
+                struct bpf_map *ops_map = bpf_object__find_map_by_name(scx_obj, "nodus_scx_ops");
+                if (ops_map) {
+                    struct bpf_link *slk = bpf_map__attach_struct_ops(ops_map);
+                    if (libbpf_get_error(slk)) {
+                        fprintf(stderr, "nodus-osd: warning: scx_nodus attach failed: %s\n",
+                                strerror((int)-libbpf_get_error(slk)));
+                        bpf_object__close(scx_obj);
+                        scx_obj = NULL;
+                    } else if (nlinks < sizeof(links) / sizeof(links[0])) {
+                        links[nlinks++] = slk;
+                        fprintf(stdout, "nodus-osd: attached nodus_scx_ops (sched_ext)\n");
+                    }
+                }
             }
         }
     }
@@ -265,7 +328,8 @@ static int cmd_daemon(const char *bpf_dir, const char *pin_dir, int enable_scx)
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
-    printf("nodus-osd: active (pin_dir=%s, scx=%s)\n", pin_dir, scx_obj ? "enabled" : "disabled");
+    printf("nodus-osd: active (pin_dir=%s, attached=%zu, scx=%s)\n",
+           pin_dir, nlinks, scx_obj ? "enabled" : "disabled");
     fflush(stdout);
 
     while (!g_stop) {
@@ -276,6 +340,11 @@ static int cmd_daemon(const char *bpf_dir, const char *pin_dir, int enable_scx)
     }
 
     if (rb) ring_buffer__free(rb);
+    for (size_t i = 0; i < nlinks; ++i)
+        bpf_link__destroy(links[i]);
+    unlink(pin_pulse);
+    unlink(pin_quota);
+    unlink(pin_rb);
     if (scx_obj) bpf_object__close(scx_obj);
     bpf_object__close(guard_obj);
     bpf_object__close(pulse_obj);

@@ -78,6 +78,18 @@ enum bpf_map_type {
 /* Minimal CO-RE kernel structs with preserve_access_index */
 #pragma clang attribute push (__attribute__((preserve_access_index)), apply_to = record)
 
+#if defined(__TARGET_ARCH_arm64)
+struct user_pt_regs {
+    __u64 regs[31];
+    __u64 sp;
+    __u64 pc;
+    __u64 pstate;
+};
+
+struct pt_regs {
+    struct user_pt_regs user_regs;
+};
+#else
 struct pt_regs {
     unsigned long r15;
     unsigned long r14;
@@ -101,6 +113,7 @@ struct pt_regs {
     unsigned long sp;
     unsigned long ss;
 };
+#endif
 
 struct inode {
     u32 i_rdev;

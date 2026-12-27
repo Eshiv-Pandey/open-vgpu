@@ -31,7 +31,8 @@ typedef enum nodus_os_pulse_backend {
     NODUS_OS_BACKEND_NONE       = 0,
     NODUS_OS_BACKEND_BPF_MMAP   = 1, /* Kernel BPF_F_MMAPABLE map (PROT_READ) */
     NODUS_OS_BACKEND_POSIX_SHM  = 2, /* User-space POSIX shm_open fallback */
-    NODUS_OS_BACKEND_FILE_MMAP  = 3  /* File-backed read-only mmap (test/fixture) */
+    NODUS_OS_BACKEND_FILE_MMAP  = 3, /* File-backed read-only mmap (test/fixture) */
+    NODUS_OS_BACKEND_BPF_LOOKUP = 4  /* Kernel BPF_F_RDONLY lookup fallback */
 } nodus_os_pulse_backend_t;
 
 typedef struct nodus_os_pulse_snapshot {
