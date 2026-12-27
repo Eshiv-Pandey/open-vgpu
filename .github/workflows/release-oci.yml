@@ -138,8 +138,6 @@ jobs:
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@v3
-        with:
-          cosign-release: v2.4.3
 
       - name: Install Syft (SPDX SBOM generator)
         uses: anchore/sbom-action/download-syft@v0
@@ -326,8 +324,6 @@ jobs:
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@v3
-        with:
-          cosign-release: v2.4.3
 
       - name: Install Syft (SPDX SBOM generator)
         uses: anchore/sbom-action/download-syft@v0
@@ -347,26 +343,49 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          KC_CACHE="$(mktemp -d "${RUNNER_TEMP:-/tmp}/kc-release.XXXXXX")"
+          run_kc() {
+            local input="$1"; shift
+            local out rc attempt
+            for attempt in 1 2 3; do
+              set +e
+              out=$(printf '%s\n' "$input" | kubeconform -cache "$KC_CACHE" -n 2 "$@" 2>&1)
+              rc=$?
+              set -e
+              printf '%s\n' "$out"
+              if [[ $rc -eq 0 ]]; then
+                return 0
+              fi
+              if ! printf '%s\n' "$out" | grep -q "failed downloading schema"; then
+                return "$rc"
+              fi
+              echo "Transient schema fetch error (attempt ${attempt}/3); retrying..." >&2
+              sleep $((attempt * 3))
+            done
+            return "$rc"
+          }
           helm lint --strict charts/open-vgpu
-          helm template open-vgpu charts/open-vgpu --namespace kube-system | kubeconform -strict -summary -verbose
+          DEFAULT_RENDER=$(helm template open-vgpu charts/open-vgpu --namespace kube-system)
+          run_kc "$DEFAULT_RENDER" -strict -summary -verbose
           AIRGAP=$(helm template open-vgpu charts/open-vgpu --namespace kube-system \
             --set global.imageRegistry=airgap.corp.internal:5000 \
             --set 'global.imagePullSecrets[0].name=corp-regcred' \
             --set image.digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
             --set initImage.repository=nodus-compute/open-vgpu/interposer \
             --set initImage.digest=sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210)
-          echo "$AIRGAP" | kubeconform -strict -summary
+          run_kc "$AIRGAP" -strict -summary
           if echo "$AIRGAP" | grep -q "ghcr\.io"; then
             echo "ERROR: ghcr.io leaked despite air-gapped registry override" >&2
             exit 1
           fi
-          helm template open-vgpu charts/open-vgpu --namespace kube-system \
+          FULL_ENTERPRISE=$(helm template open-vgpu charts/open-vgpu --namespace kube-system \
             --set slicesPerGPU=8 \
             --set webhook.enabled=true \
             --set dra.enabled=true \
             --set metrics.enabled=true \
             --set podDisruptionBudget.enabled=true \
-            --set cleanup.enabled=true | kubeconform -strict -summary -kubernetes-version 1.32.0
+            --set cleanup.enabled=true)
+          run_kc "$FULL_ENTERPRISE" -strict -summary -kubernetes-version 1.32.0
 
       - name: Package OCI Helm chart & generate SPDX 2.3 SBOM
         id: pkg

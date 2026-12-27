@@ -137,14 +137,34 @@ jobs:
           "$BIN_DIR/kubeconform" -v
       - name: Lint Helm chart
         run: helm lint --strict charts/open-vgpu
-      - name: Validate rendered Helm chart
+      - name: Validate rendered Helm chart & enterprise matrices
+        shell: bash
         run: |
-          set -o pipefail
-          helm template open-vgpu charts/open-vgpu --namespace kube-system | kubeconform -strict -summary -verbose
-      - name: Validate rendered Helm chart (enterprise matrix: digests, air-gap, PDB, webhook, DRA, cleanup)
-        run: |
-          set -o pipefail
-          helm template open-vgpu charts/open-vgpu --namespace kube-system \
+          set -euo pipefail
+          KC_CACHE="$(mktemp -d "${RUNNER_TEMP:-/tmp}/kc-cache.XXXXXX")"
+          run_kc() {
+            local input="$1"; shift
+            local out rc attempt
+            for attempt in 1 2 3; do
+              set +e
+              out=$(printf '%s\n' "$input" | kubeconform -cache "$KC_CACHE" -n 2 "$@" 2>&1)
+              rc=$?
+              set -e
+              printf '%s\n' "$out"
+              if [[ $rc -eq 0 ]]; then
+                return 0
+              fi
+              if ! printf '%s\n' "$out" | grep -q "failed downloading schema"; then
+                return "$rc"
+              fi
+              echo "Transient schema fetch error (attempt ${attempt}/3); retrying..." >&2
+              sleep $((attempt * 3))
+            done
+            return "$rc"
+          }
+          DEFAULT_RENDER=$(helm template open-vgpu charts/open-vgpu --namespace kube-system)
+          run_kc "$DEFAULT_RENDER" -strict -summary -verbose
+          ENTERPRISE_RENDER=$(helm template open-vgpu charts/open-vgpu --namespace kube-system \
             --set slicesPerGPU=8 \
             --set webhook.enabled=true \
             --set dra.enabled=true \
@@ -154,16 +174,35 @@ jobs:
             --set global.imageRegistry=airgap.corp.internal:5000 \
             --set image.digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
             --set nodeSelector.accelerator=nvidia \
-            --set 'tolerations=null' | kubeconform -strict -summary -kubernetes-version 1.32.0
+            --set 'tolerations=null')
+          run_kc "$ENTERPRISE_RENDER" -strict -summary -kubernetes-version 1.32.0
       - name: Run Helm enterprise & clean-rollback contract test suite
         run: PYTHONPATH=src python3 -m unittest tests.test_k8s_resilience -v
       - name: Validate example & multi-tenant soak Kubernetes manifests
+        shell: bash
         run: |
-          kubeconform -strict -summary -verbose \
-            deploy/examples/workloads.yaml \
-            deploy/soak/vllm-multitenant-deployment.yaml \
-            deploy/soak/sglang-multitenant-deployment.yaml \
-            deploy/soak/soak-harness-job.yaml
+          set -euo pipefail
+          KC_CACHE="$(mktemp -d "${RUNNER_TEMP:-/tmp}/kc-manifests.XXXXXX")"
+          for attempt in 1 2 3; do
+            set +e
+            out=$(kubeconform -cache "$KC_CACHE" -n 2 -strict -summary -verbose \
+              deploy/examples/workloads.yaml \
+              deploy/soak/vllm-multitenant-deployment.yaml \
+              deploy/soak/sglang-multitenant-deployment.yaml \
+              deploy/soak/soak-harness-job.yaml 2>&1)
+            rc=$?
+            set -e
+            printf '%s\n' "$out"
+            if [[ $rc -eq 0 ]]; then
+              exit 0
+            fi
+            if ! printf '%s\n' "$out" | grep -q "failed downloading schema"; then
+              exit "$rc"
+            fi
+            echo "Transient schema fetch error (attempt ${attempt}/3); retrying..." >&2
+            sleep $((attempt * 3))
+          done
+          exit "$rc"
 
   test-k8s-resilience:
     needs: scope

@@ -208,7 +208,7 @@ spec:
         - name: worker
           image: debian:bookworm-slim
           imagePullPolicy: Never
-          command: ["/bin/sh", "-c", "env > /tmp/vgpu.env && sleep 3600"]
+          command: ["/bin/sh", "-c", "env > /tmp/vgpu.env.tmp && mv /tmp/vgpu.env.tmp /tmp/vgpu.env && sleep 3600"]
           resources:
             limits:
               open-vgpu.ai/gpu: "1"
@@ -218,15 +218,18 @@ kubectl -n "$WORKLOAD_NS" rollout status deployment/vllm-tenant --timeout=120s
 TENANT_NODES="$(kubectl -n "$WORKLOAD_NS" get pods -l app=vllm-tenant -o jsonpath='{.items[*].spec.nodeName}')"
 log "vllm-tenant pods scheduled across nodes: $TENANT_NODES"
 FIRST_POD="$(kubectl -n "$WORKLOAD_NS" get pods -l app=vllm-tenant -o jsonpath='{.items[0].metadata.name}')"
-POD_ENV="$(kubectl -n "$WORKLOAD_NS" exec "$FIRST_POD" -- cat /tmp/vgpu.env)"
+POD_ENV="$(kubectl -n "$WORKLOAD_NS" exec "$FIRST_POD" -- sh -ec 'for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s /tmp/vgpu.env ] && break; sleep 0.2; done; cat /tmp/vgpu.env')"
 grep -q "LD_PRELOAD=/opt/open-vgpu/lib/libopenvgpu.so" <<<"$POD_ENV"
 grep -q "VGPU_MEM_LIMIT_MB=20224" <<<"$POD_ENV"
 grep -q "VGPU_SHARED=/dev/shm/open-vgpu-" <<<"$POD_ENV"
 kubectl -n "$WORKLOAD_NS" exec "$FIRST_POD" -- test -r /opt/open-vgpu/lib/libopenvgpu.so
 log "Verified: real Kubelet DevicePlugin injected LD_PRELOAD, VGPU_MEM_LIMIT_MB=20224 & VGPU_SHARED"
 
-# Saturate remaining 3 slices on WORKER1 with low-priority batch pods, then preempt with high-priority pod!
-for i in 1 2 3; do
+# Saturate all remaining free slices on WORKER1 with low-priority batch pods, then preempt with a 2-slice high-priority pod!
+USED_ON_W1="$(kubectl -n "$WORKLOAD_NS" get pods -l app=vllm-tenant --field-selector "spec.nodeName=$WORKER1" --no-headers | wc -l | tr -d ' ')"
+FREE_ON_W1=$((4 - USED_ON_W1))
+log "WORKER1 currently hosts $USED_ON_W1 vllm-tenant pod(s); saturating remaining $FREE_ON_W1 slice(s) with low-priority batch pods"
+for i in $(seq 1 "$FREE_ON_W1"); do
   kubectl apply -f - <<YAML
 apiVersion: v1
 kind: Pod
@@ -267,13 +270,13 @@ spec:
     - name: interactive
       image: debian:bookworm-slim
       imagePullPolicy: Never
-      command: ["/bin/sh", "-c", "env > /tmp/preempt.env && sleep 3600"]
+      command: ["/bin/sh", "-c", "env > /tmp/preempt.env.tmp && mv /tmp/preempt.env.tmp /tmp/preempt.env && sleep 3600"]
       resources:
         limits:
           open-vgpu.ai/gpu: "2"
 YAML
 kubectl -n "$WORKLOAD_NS" wait --for=condition=Ready pod/interactive-preemptor --timeout=90s
-kubectl -n "$WORKLOAD_NS" exec interactive-preemptor -- grep -q "VGPU_MEM_LIMIT_MB=40448" /tmp/preempt.env
+kubectl -n "$WORKLOAD_NS" exec interactive-preemptor -- sh -ec 'for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s /tmp/preempt.env ] && break; sleep 0.2; done; grep -q "VGPU_MEM_LIMIT_MB=40448" /tmp/preempt.env'
 log "Verified: Kubernetes priority preemption evicted low-priority pods and admitted 2-slice high-priority pod (40448 MiB)"
 
 kubectl -n "$WORKLOAD_NS" delete pod -l tier=batch-low --ignore-not-found --wait=true
