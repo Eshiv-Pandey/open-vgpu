@@ -306,30 +306,43 @@ func parseMiBString(raw string) (uint64, error) {
 func (s *Scheduler) SchedulePod(req PodGPURequest) (PodScheduleDecision, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.pruneExpiredLocked()
 	return s.schedulePodLocked(req)
 }
 
 // ScheduleGang atomically schedules a Volcano PodGroup or Kueue Workload gang (all-or-nothing across minMember).
+// Each PodUID counts once, and failed admission releases only reservations created by this call.
 func (s *Scheduler) ScheduleGang(gangID string, minMember int, members []PodGPURequest) ([]PodScheduleDecision, error) {
 	if gangID == "" || minMember < 1 || len(members) < minMember {
 		return nil, fmt.Errorf("invalid gang request %q: minMember=%d len=%d", gangID, minMember, len(members))
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Prune once before checking ownership so expiry cannot remove a member mid-admission.
+	s.pruneExpiredLocked()
 
 	admitted := make([]PodScheduleDecision, 0, len(members))
+	created := make([]string, 0, len(members))
+	seen := make(map[string]bool, len(members))
 	for _, m := range members {
+		if seen[m.PodUID] {
+			continue
+		}
+		seen[m.PodUID] = true
+		_, existing := s.pods[m.PodUID]
 		m.GangGroup = gangID
 		dec, err := s.schedulePodLocked(m)
 		if err != nil {
 			continue
 		}
 		admitted = append(admitted, dec)
+		if !existing {
+			created = append(created, dec.PodUID)
+		}
 	}
 	if len(admitted) < minMember {
-		// Atomic rollback: release every partial reservation so gang jobs never deadlock!
-		for _, dec := range admitted {
-			s.releasePodLocked(dec.PodUID)
+		for _, uid := range created {
+			s.releasePodLocked(uid)
 		}
 		return nil, fmt.Errorf("gang %q failed atomic minMember=%d admission (only %d/%d fit)", gangID, minMember, len(admitted), len(members))
 	}
@@ -370,11 +383,11 @@ func (s *Scheduler) releasePodLocked(podUID string) bool {
 	return true
 }
 
+// Callers must hold s.mu and prune expired reservations before scheduling.
 func (s *Scheduler) schedulePodLocked(req PodGPURequest) (PodScheduleDecision, error) {
 	if req.PodUID == "" {
 		return PodScheduleDecision{}, errors.New("pod_uid is required")
 	}
-	s.pruneExpiredLocked()
 	if existing, dup := s.pods[req.PodUID]; dup {
 		s.reservedAt[req.PodUID] = s.nowLocked()
 		return existing, nil
