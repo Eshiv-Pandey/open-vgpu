@@ -1,61 +1,54 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="340" viewBox="0 0 1280 340" role="img" aria-labelledby="title desc">
-  <title id="title">open-vgpu Model A open-core editions</title>
-  <desc id="desc">Comparison of Apache-2.0 open-vgpu core, Nodus Fabric free idle-sharing tier, and Nodus Fabric Enterprise offline tier.</desc>
-  <defs>
-    <style>
-      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
-      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; }
-    </style>
-  </defs>
-
-  <rect width="1280" height="340" rx="20" fill="#fbfafa"/>
-  <rect x="0.5" y="0.5" width="1279" height="339" rx="19.5" fill="none" stroke="#dfdae2"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 276" width="920" height="276" role="img" aria-label="open-vgpu Apache-2.0 core and Nodus Fabric upgrade editions">
+  <rect width="920" height="276" rx="8" fill="#fcfbfd" stroke="#dfdae2" stroke-width="1.5"/>
 
   <!-- Column 1: open-vgpu Core -->
-  <g transform="translate(36 32)">
-    <rect width="380" height="276" rx="14" fill="#ffffff" stroke="#dfdae2"/>
-    <text x="28" y="36" class="mono" font-size="12" font-weight="600" fill="#366296" letter-spacing="0.8">01 · APACHE-2.0 · 100% OFFLINE</text>
-    <text x="28" y="72" class="sans" font-size="24" font-weight="700" fill="#211c29">open-vgpu</text>
-    <text x="28" y="94" class="mono" font-size="13" fill="#625b69">free forever · zero phone-home</text>
-    <line x1="28" y1="112" x2="352" y2="112" stroke="#ece8ef"/>
-    <g class="sans" font-size="14" fill="#3f3947">
-      <circle cx="34" cy="138" r="3" fill="#4f83bd"/><text x="48" y="143">Zero-header C11 shim (24/24 CUDA doors)</text>
-      <circle cx="34" cy="166" r="3" fill="#4f83bd"/><text x="48" y="171">Exact slice cuMemGetInfo + OSS --sm pacer</text>
-      <circle cx="34" cy="194" r="3" fill="#4f83bd"/><text x="48" y="199">K8s Device Plugin, DRA, Webhook, Helm</text>
-      <circle cx="34" cy="222" r="3" fill="#4f83bd"/><text x="48" y="227">Hardware MIG + Rust CLI + AEAD vault</text>
-      <circle cx="34" cy="250" r="3" fill="#4f83bd"/><text x="48" y="255">Ubuntu 20.04+ glibc 2.31+ portability</text>
+  <g transform="translate(24, 24)">
+    <rect width="276" height="228" rx="6" fill="#ffffff" stroke="#dfdae2"/>
+    <rect x="0" y="0" width="276" height="4" rx="2" fill="#211c29"/>
+    <rect x="20" y="20" width="150" height="22" rx="4" fill="#efedf3"/>
+    <text x="95" y="35" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5" font-weight="600" fill="#211c29">APACHE-2.0 · OFFLINE</text>
+    <text x="20" y="72" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Helvetica,Arial,sans-serif" font-size="20" font-weight="700" fill="#211c29">open-vgpu</text>
+    <text x="20" y="92" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.5" fill="#625b69">open-vgpu run -m 12g --sm 50%</text>
+    <line x1="20" y1="108" x2="256" y2="108" stroke="#efedf3"/>
+    <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Helvetica,Arial,sans-serif" font-size="12.5" fill="#211c29">
+      <text x="20" y="132">· Exact VRAM &amp; SM slice caps</text>
+      <text x="20" y="156">· Virtualized cuMemGetInfo &amp; NVML</text>
+      <text x="20" y="180">· K8s Device Plugin, DRA &amp; Helm</text>
+      <text x="20" y="204">· Drop-in HAMi compatibility</text>
     </g>
   </g>
 
-  <!-- Column 2: Nodus Fabric (Idle-Sharing) -->
-  <g transform="translate(450 32)">
-    <rect width="380" height="276" rx="14" fill="#ffffff" stroke="#dfdae2"/>
-    <text x="28" y="36" class="mono" font-size="12" font-weight="600" fill="#246c50" letter-spacing="0.8">02 · FREE WITH IDLE SHARING</text>
-    <text x="28" y="72" class="sans" font-size="24" font-weight="700" fill="#211c29">Nodus Fabric</text>
-    <text x="28" y="94" class="mono" font-size="13" fill="#246c50">open-vgpu share on</text>
-    <line x1="28" y1="112" x2="352" y2="112" stroke="#ece8ef"/>
-    <g class="sans" font-size="14" fill="#3f3947">
-      <circle cx="34" cy="138" r="3" fill="#3b9472"/><text x="48" y="143">CUDA 12.8 Dual Green Contexts (5 ns)</text>
-      <circle cx="34" cy="166" r="3" fill="#3b9472"/><text x="48" y="171">93% solo H100 throughput during lulls</text>
-      <circle cx="34" cy="194" r="3" fill="#3b9472"/><text x="48" y="199">CUDA VMM ballooning (135.6% VRAM, 0 OOMs)</text>
-      <circle cx="34" cy="222" r="3" fill="#3b9472"/><text x="48" y="227">4-layer LAN/RDMA firewall + HBM scrub</text>
-      <circle cx="34" cy="250" r="3" fill="#3b9472"/><text x="48" y="255">&lt;50 ms local owner reclaim + idle payouts</text>
+  <!-- Column 2: Nodus Fabric -->
+  <g transform="translate(322, 24)">
+    <rect width="276" height="228" rx="6" fill="#ffffff" stroke="#654a7d" stroke-width="1.5"/>
+    <rect x="0" y="0" width="276" height="4" rx="2" fill="#654a7d"/>
+    <rect x="20" y="20" width="166" height="22" rx="4" fill="#f4eff8"/>
+    <text x="103" y="35" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5" font-weight="600" fill="#654a7d">FREE · IDLE SHARING</text>
+    <text x="20" y="72" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Helvetica,Arial,sans-serif" font-size="20" font-weight="700" fill="#211c29">Nodus Fabric</text>
+    <text x="20" y="92" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.5" fill="#654a7d">open-vgpu share on</text>
+    <line x1="20" y1="108" x2="256" y2="108" stroke="#efedf3"/>
+    <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Helvetica,Arial,sans-serif" font-size="12.5" fill="#211c29">
+      <text x="20" y="132">· 5 ns Dual Green Contexts (93% lull)</text>
+      <text x="20" y="156">· 135.6% CUDA VMM ballooning</text>
+      <text x="20" y="180">· 4-layer microVM &amp; LAN firewall</text>
+      <text x="20" y="204">· &lt;50 ms local owner GPU reclaim</text>
     </g>
   </g>
 
-  <!-- Column 3: Nodus Fabric Enterprise -->
-  <g transform="translate(864 32)">
-    <rect width="380" height="276" rx="14" fill="#ffffff" stroke="#dfdae2"/>
-    <text x="28" y="36" class="mono" font-size="12" font-weight="600" fill="#654a7d" letter-spacing="0.8">03 · AIR-GAPPED · PER-GPU LICENSE</text>
-    <text x="28" y="72" class="sans" font-size="24" font-weight="700" fill="#211c29">Fabric Enterprise</text>
-    <text x="28" y="94" class="mono" font-size="13" fill="#654a7d">open-vgpu cloud license activate</text>
-    <line x1="28" y1="112" x2="352" y2="112" stroke="#ece8ef"/>
-    <g class="sans" font-size="14" fill="#3f3947">
-      <circle cx="34" cy="138" r="3" fill="#654a7d"/><text x="48" y="143">Full Nodus Fabric elastic runtime</text>
-      <circle cx="34" cy="166" r="3" fill="#654a7d"/><text x="48" y="171">Zero external idle sharing (100% private)</text>
-      <circle cx="34" cy="194" r="3" fill="#654a7d"/><text x="48" y="199">Offline Ed25519 key (no license server)</text>
-      <circle cx="34" cy="222" r="3" fill="#654a7d"/><text x="48" y="227">14-day non-disruptive renewal grace</text>
-      <circle cx="34" cy="250" r="3" fill="#654a7d"/><text x="48" y="255">Multi-cluster RBAC, CC=ON, 24/7 SLA</text>
+  <!-- Column 3: Fabric Enterprise -->
+  <g transform="translate(620, 24)">
+    <rect width="276" height="228" rx="6" fill="#ffffff" stroke="#dfdae2"/>
+    <rect x="0" y="0" width="276" height="4" rx="2" fill="#1f6f43"/>
+    <rect x="20" y="20" width="174" height="22" rx="4" fill="#edf7f1"/>
+    <text x="107" y="35" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5" font-weight="600" fill="#1f6f43">AIR-GAPPED · ENTERPRISE</text>
+    <text x="20" y="72" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Helvetica,Arial,sans-serif" font-size="20" font-weight="700" fill="#211c29">Fabric Enterprise</text>
+    <text x="20" y="92" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.5" fill="#1f6f43">open-vgpu license activate</text>
+    <line x1="20" y1="108" x2="256" y2="108" stroke="#efedf3"/>
+    <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Helvetica,Arial,sans-serif" font-size="12.5" fill="#211c29">
+      <text x="20" y="132">· Full elastic Green Context + VMM</text>
+      <text x="20" y="156">· Zero external idle GPU sharing</text>
+      <text x="20" y="180">· Offline Ed25519 license key</text>
+      <text x="20" y="204">· Multi-cluster RBAC, CC=ON &amp; SLA</text>
     </g>
   </g>
 </svg>

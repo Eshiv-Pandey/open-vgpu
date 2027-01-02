@@ -55,7 +55,9 @@ NODUS_LANDING_TOKENS = (
     "--purple: #654a7d",
     "--lav: #b9a0cf",
     "--tint: #e8dbf0",
+    "--pick: #eae4f6",
     "--white: #fbfafa",
+    "--wash: #fcfbfd",
     "--line: #dfdae2",
     "--quiet: #625b69",
     "/fonts/instrument-sans.woff2",
@@ -64,17 +66,20 @@ NODUS_LANDING_TOKENS = (
 )
 
 NODUS_CONSOLE_TOKENS = (
+    "color-scheme: light",
     "--nd-bg-canvas: #ffffff",
-    "--nd-bg-shell: #fafafa",
-    "--nd-border-default: #e5e7eb",
-    "--nd-text-primary: #111315",
-    "--nd-accent: #141517",
-    "--nd-action-primary: #141517",
+    "--nd-bg-shell: #fbfafa",
+    "--nd-bg-subtle: #f5f2f8",
+    "--nd-bg-nav-active: #eae4f6",
+    "--nd-border-default: #dfdae2",
+    "--nd-text-primary: #211c29",
+    "--nd-accent: #654a7d",
+    "--nd-action-primary: #211c29",
     "--nd-action-primary-fg: #ffffff",
-    "--nd-action-primary-border: #141517",
-    "--nd-bg-canvas: #0f1012",
-    "--nd-action-primary: #f4f4f5",
-    "/fonts/inter.woff2",
+    "--nd-radius-lg: 0px",
+    "--vram-0: #654a7d",
+    "--vram-track: #efedf3",
+    "/fonts/instrument-sans.woff2",
     "/fonts/jetbrains-mono.woff2",
     "/marks/nodus.svg",
 )
@@ -452,14 +457,17 @@ class TestAEOMigrationGuides(unittest.TestCase):
             self.assertIn(route, worker_src, f"worker.mjs missing route check {route}")
 
         landing_src = (ROOT / "web/vgpu-site/src/ui_landing.mjs").read_text(encoding="utf-8")
+        guides_src = (ROOT / "web/vgpu-site/src/ui_guides.mjs").read_text(encoding="utf-8")
         fleet_src = (ROOT / "web/vgpu-site/src/ui_fleet.mjs").read_text(encoding="utf-8")
         for token in NODUS_LANDING_TOKENS:
             self.assertIn(token, landing_src, f"ui_landing.mjs missing Nodus landing token {token!r}")
             self.assertIn(token, fleet_src, f"ui_fleet.mjs missing Nodus landing token {token!r}")
         for token in NODUS_CONSOLE_TOKENS:
             self.assertIn(token, fleet_src, f"ui_fleet.mjs missing Nodus console token {token!r}")
-        self.assertNotIn('content="dark"', landing_src)
-        self.assertNotIn('content="dark"', fleet_src)
+        for pure_light_src in (landing_src, guides_src, fleet_src):
+            self.assertNotIn('content="dark"', pure_light_src)
+            self.assertNotIn('data-theme="dark"', pure_light_src)
+            self.assertNotIn("prefers-color-scheme: dark", pure_light_src)
         self.assertGreaterEqual(
             landing_src.count('href="/guides">Migration Guides</a>'),
             2,

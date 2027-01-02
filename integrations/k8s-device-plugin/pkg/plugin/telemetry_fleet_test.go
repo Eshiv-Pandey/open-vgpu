@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,7 +33,7 @@ func shortSocketTempDir(t *testing.T) string {
 }
 
 func TestTelemetryOptOutMatrix(t *testing.T) {
-	optOutVars := []string{"OPEN_VGPU_NO_ANALYTICS", "DO_NOT_TRACK", "SCARF_NO_ANALYTICS"}
+	optOutVars := []string{"OPEN_VGPU_NO_ANALYTICS", "OPEN_VGPU_NO_TELEMETRY", "DO_NOT_TRACK", "SCARF_NO_ANALYTICS"}
 	cases := []struct {
 		val  string
 		want bool
@@ -137,7 +138,7 @@ func TestSendTelemetryPingOnceSchemaOptOutAndFaultTolerance(t *testing.T) {
 	if got.Schema != "open_vgpu.telemetry.v1" {
 		t.Fatalf("unexpected schema: %q", got.Schema)
 	}
-	if got.Surface != "k8s_plugin" || got.Command != "k8s.heartbeat" || got.Version != "0.4.0" || got.Tier != "oss" {
+	if got.Surface != "k8s_plugin" || got.Command != "k8s.heartbeat" || got.Version != "0.5.0" || got.Tier != "oss" {
 		t.Fatalf("unexpected telemetry metadata: %+v", got)
 	}
 	if got.OS != runtime.GOOS || got.Arch != runtime.GOARCH {
@@ -149,10 +150,39 @@ func TestSendTelemetryPingOnceSchemaOptOutAndFaultTolerance(t *testing.T) {
 	if _, err := hex.DecodeString(got.InstallID); err != nil {
 		t.Fatalf("install_id is not valid hex: %v", err)
 	}
-	// Verify deterministic SHA-256 of "open-vgpu-k8s:<nodeName>:<sortedGPUUUIDs>" and zero raw hostname leakage.
-	wantHash := sha256.Sum256([]byte("open-vgpu-k8s:k8s-gpu-worker-07:GPU-AAA,GPU-BBB,GPU-CCC"))
-	if got.InstallID != hex.EncodeToString(wantHash[:]) {
-		t.Fatalf("install_id mismatch: got %s, want %s", got.InstallID, hex.EncodeToString(wantHash[:]))
+	// Verify install_id is derived from a random seed rather than nodeName or GPU UUIDs,
+	// preventing cross-endpoint correlation with fleet sync snapshots.
+	legacyDeterministic := sha256.Sum256([]byte("open-vgpu-k8s:k8s-gpu-worker-07:GPU-AAA,GPU-BBB,GPU-CCC"))
+	if got.InstallID == hex.EncodeToString(legacyDeterministic[:]) {
+		t.Fatalf("install_id must not be derived from node name and GPU UUIDs: %s", got.InstallID)
+	}
+	if again := srv.BuildTelemetryPayload("k8s-gpu-worker-07", getenv); again.InstallID != got.InstallID {
+		t.Fatalf("expected stable install_id across calls on same Server: %s vs %s", again.InstallID, got.InstallID)
+	}
+	srv2 := NewServer(alloc)
+	if other := srv2.BuildTelemetryPayload("k8s-gpu-worker-07", getenv); other.InstallID == got.InstallID {
+		t.Fatalf("expected fresh random install_id on independent unpersisted Server, got identical %s", other.InstallID)
+	}
+	persistDir := t.TempDir()
+	persistEnv := func(k string) string {
+		if k == "OPEN_VGPU_STATE_DIR" {
+			return persistDir
+		}
+		return env[k]
+	}
+	srvPersist1 := NewServer(alloc)
+	persistedID1 := srvPersist1.BuildTelemetryPayload("k8s-gpu-worker-07", persistEnv).InstallID
+	idInfo, statErr := os.Lstat(filepath.Join(persistDir, "telemetry_id"))
+	if statErr != nil {
+		t.Fatalf("expected persisted telemetry_id file: %v", statErr)
+	}
+	if idInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 telemetry_id permissions, got %o", idInfo.Mode().Perm())
+	}
+	srvPersist2 := NewServer(alloc)
+	persistedID2 := srvPersist2.BuildTelemetryPayload("different-node-name", persistEnv).InstallID
+	if persistedID1 != persistedID2 {
+		t.Fatalf("expected persisted install_id across Server restart: %s vs %s", persistedID1, persistedID2)
 	}
 	rawJSON, _ := json.Marshal(raw)
 	if strings.Contains(string(rawJSON), "k8s-gpu-worker-07") || strings.Contains(string(rawJSON), "GPU-AAA") {
@@ -246,7 +276,7 @@ func TestFleetNodeSnapshotEndpointUnixSocketAndPushFleetSync(t *testing.T) {
 	if snap.Schema != "open_vgpu.fleet.node.v1" || snap.NodeID != "k8s-gpu-node-01" || snap.Hostname != "k8s-gpu-node-01" {
 		t.Fatalf("unexpected FleetNodeSnapshot header: %+v", snap)
 	}
-	if snap.Surface != "k8s_plugin" || snap.Version != "0.4.0" || snap.Tier != "oss" || snap.ObservedAt <= 0 {
+	if snap.Surface != "k8s_plugin" || snap.Version != "0.5.0" || snap.Tier != "oss" || snap.ObservedAt <= 0 {
 		t.Fatalf("unexpected FleetNodeSnapshot metadata: %+v", snap)
 	}
 	if len(snap.GPUs) != 2 {
@@ -440,16 +470,20 @@ func TestModernSegmentedSiliconDashboardXSSAndContent(t *testing.T) {
 		t.Fatalf("expected HTML-escaped gang group in /ui output")
 	}
 
-	// 2. Modern Segmented-Silicon UI elements, KPI strip, Pod YAML, Fleet Link & Nodus Fabric banner assertions.
+	// 2. Canonical Nodus light-first Segmented-Silicon UI, KPI strip, Turnkey Quotas, Scale-to-Zero, Pod YAML & Nodus Fabric assertions.
 	for _, want := range []string{
-		"#07090e",
-		"#0e131b",
+		"#fbfafa",
+		"#fcfbfd",
+		"#211c29",
+		"#654a7d",
 		"1px solid var(--border)",
 		"Physical GPUs",
 		"Active Fractional Slices / Pods",
 		"Packing Density",
 		"Cluster VRAM Reserved / Allocatable",
 		"Contained OOM / Admission Denials",
+		"Node Scale-to-Zero &amp; Consolidation",
+		"Turnkey Team Quotas &amp; GPU Chargeback",
 		"silicon-bar",
 		"silicon-seg",
 		"silicon-free",
@@ -533,5 +567,287 @@ func TestOutboundHTTPSAndRedirectHardening(t *testing.T) {
 	}
 	if targetHits.Load() != 0 {
 		t.Fatalf("telemetry redirect target was contacted %d time(s)", targetHits.Load())
+	}
+}
+
+func TestParseNvidiaSMIStatsAndLiveProbe(t *testing.T) {
+	csvSample := strings.Join([]string{
+		"0, 18432.4, 67, 61, 318.75",
+		"1, 4096, 12.6, 48.2, 142.1",
+		"2, 2048, [N/A], 54, [Not Supported]",
+		"3, [GPU is lost], N/A, N/A, N/A",
+		"4, 999999, 145, 190, 9500",
+		"malformed,line",
+		"",
+	}, "\n")
+
+	parsed := ParseNvidiaSMIStats(csvSample)
+	if len(parsed) != 4 {
+		t.Fatalf("expected 4 valid GPU entries from ParseNvidiaSMIStats, got %d: %+v", len(parsed), parsed)
+	}
+
+	s0, ok := parsed[0]
+	if !ok || !s0.HasUsedMB || s0.UsedMB != 18432 || !s0.HasUtilization || s0.UtilizationPct != 67 ||
+		!s0.HasTemperature || s0.TemperatureC != 61 || !s0.HasPower || s0.PowerW != 319 {
+		t.Fatalf("unexpected GPU 0 parsed stats: %+v", s0)
+	}
+
+	s1, ok := parsed[1]
+	if !ok || s1.UsedMB != 4096 || s1.UtilizationPct != 13 || s1.TemperatureC != 48 || s1.PowerW != 142 {
+		t.Fatalf("unexpected GPU 1 parsed stats: %+v", s1)
+	}
+
+	s2, ok := parsed[2]
+	if !ok || !s2.HasUsedMB || s2.UsedMB != 2048 || s2.HasUtilization || !s2.HasTemperature || s2.TemperatureC != 54 || s2.HasPower {
+		t.Fatalf("unexpected partial GPU 2 parsed stats: %+v", s2)
+	}
+
+	if _, exists := parsed[3]; exists {
+		t.Fatalf("expected GPU 3 with all unavailable fields to be omitted: %+v", parsed[3])
+	}
+
+	s4, ok := parsed[4]
+	if !ok || s4.UtilizationPct != 100 || s4.TemperatureC != 150 || s4.PowerW != 5000 {
+		t.Fatalf("expected out-of-bounds GPU 4 metrics to clamp cleanly, got %+v", s4)
+	}
+
+	gpus := []PhysicalGPU{
+		{Index: 0, UUID: "GPU-LIVE-0", Name: "NVIDIA H100 80GB HBM3", TotalMemoryMB: 81920},
+		{Index: 1, UUID: "GPU-LIVE-1", Name: "NVIDIA H100 80GB HBM3", TotalMemoryMB: 81920},
+	}
+	alloc, err := NewAllocator(gpus, Config{SlicesPerGPU: 4, ReserveHeadroomMB: 512})
+	if err != nil {
+		t.Fatalf("NewAllocator: %v", err)
+	}
+	srv := NewServer(alloc)
+	if _, err := srv.Scheduler().SchedulePod(PodGPURequest{
+		PodUID: "pod-live-1", PodName: "vllm-live", Count: 1, MemoryMBPerGPU: 24576, ComputePctPerGPU: 50, Policy: PolicyBinpack,
+	}); err != nil {
+		t.Fatalf("SchedulePod: %v", err)
+	}
+
+	// 1. Missing nvidia-smi binary must fall back cleanly to scheduler reservation values.
+	missingBin := filepath.Join(t.TempDir(), "no-such-nvidia-smi")
+	srv.SetLiveGPUStatsProbe(NvidiaSMIStatsProbe(missingBin))
+	fallbackSnap := srv.BuildFleetNodeSnapshot("k8s-live-node")
+	if len(fallbackSnap.GPUs) != 2 {
+		t.Fatalf("expected 2 GPUs in fallback snapshot, got %d", len(fallbackSnap.GPUs))
+	}
+	if fallbackSnap.GPUs[0].UsedMB != 24576 || fallbackSnap.GPUs[0].UtilizationPct != 50 ||
+		fallbackSnap.GPUs[0].TemperatureC != 0 || fallbackSnap.GPUs[0].PowerW != 0 {
+		t.Fatalf("expected clean fallback metrics on GPU 0, got %+v", fallbackSnap.GPUs[0])
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	// 2. Fake executable nvidia-smi script must populate UsedMB, UtilizationPct, TemperatureC, and PowerW.
+	binDir := t.TempDir()
+	fakeSMI := filepath.Join(binDir, "fake-nvidia-smi")
+	script := "#!/bin/sh\nprintf '0, 14336, 72, 63, 412.4\\n1, 1024, 9, 44, 98.2\\n'\n"
+	if err := os.WriteFile(fakeSMI, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake-nvidia-smi: %v", err)
+	}
+	srv.SetLiveGPUStatsProbe(NvidiaSMIStatsProbe(fakeSMI))
+	liveSnap := srv.BuildFleetNodeSnapshot("k8s-live-node")
+	if liveSnap.GPUs[0].ReservedMB != 24576 || liveSnap.GPUs[0].UsedMB != 14336 ||
+		liveSnap.GPUs[0].UtilizationPct != 72 || liveSnap.GPUs[0].TemperatureC != 63 || liveSnap.GPUs[0].PowerW != 412 {
+		t.Fatalf("expected live nvidia-smi metrics on GPU 0, got %+v", liveSnap.GPUs[0])
+	}
+	if liveSnap.GPUs[1].ReservedMB != 0 || liveSnap.GPUs[1].UsedMB != 1024 ||
+		liveSnap.GPUs[1].UtilizationPct != 9 || liveSnap.GPUs[1].TemperatureC != 44 || liveSnap.GPUs[1].PowerW != 98 {
+		t.Fatalf("expected live nvidia-smi metrics on GPU 1, got %+v", liveSnap.GPUs[1])
+	}
+
+	// 3. Hung nvidia-smi binary must time out within liveGPUStatsProbeTimeout and fall back without crashing.
+	hungSMI := filepath.Join(binDir, "hung-nvidia-smi")
+	if err := os.WriteFile(hungSMI, []byte("#!/bin/sh\nsleep 10\n"), 0o755); err != nil {
+		t.Fatalf("write hung-nvidia-smi: %v", err)
+	}
+	srv.SetLiveGPUStatsProbe(NvidiaSMIStatsProbe(hungSMI))
+	start := time.Now()
+	timedOutSnap := srv.BuildFleetNodeSnapshot("k8s-live-node")
+	elapsed := time.Since(start)
+	if elapsed > 4500*time.Millisecond {
+		t.Fatalf("expected hung nvidia-smi probe to time out near 2s, took %s", elapsed)
+	}
+	if timedOutSnap.GPUs[0].UsedMB != 24576 || timedOutSnap.GPUs[0].TemperatureC != 0 {
+		t.Fatalf("expected fallback metrics after probe timeout, got %+v", timedOutSnap.GPUs[0])
+	}
+}
+
+func TestFleetSyncResponseDirectivesAndThreadSafety(t *testing.T) {
+	srv := oneGPUServer(t)
+	srv.SetLiveGPUStatsProbe(nil)
+
+	if srv.FleetSchedulable() != "active" || !srv.IsNodeSchedulable() {
+		t.Fatalf("expected initial server schedulable state to be active, got %+v", srv.FleetSyncState())
+	}
+
+	var round atomic.Int32
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		switch round.Add(1) {
+		case 1:
+			_, _ = w.Write([]byte(`{"ok":true,"fleet_id":"flt_ctrl_01","nodes_active":3,"schedulable":"cordoned","label":"canary-rack-2","default_policy":"spread"}`))
+		case 2:
+			_, _ = w.Write([]byte(`{"ok":true,"fleet_id":"flt_ctrl_01","nodes_active":3,"schedulable":"draining","label":"maint-drain","default_policy":"binpack"}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true,"fleet_id":"flt_ctrl_01","nodes_active":4,"schedulable":"active","label":"prod-pool","default_policy":"hard_cap"}`))
+		}
+	}))
+	defer hub.Close()
+
+	// Round 1: cordoned directive applied to server state and reflected in /v1/fleet-node.
+	if err := srv.PushFleetSyncOnce(context.Background(), hub.URL, "ovgpu_wt_ctrl", "k8s-ctrl-node", hub.Client()); err != nil {
+		t.Fatalf("PushFleetSyncOnce round 1: %v", err)
+	}
+	st1 := srv.FleetSyncState()
+	if st1.FleetID != "flt_ctrl_01" || st1.NodesActive != 3 || st1.Schedulable != "cordoned" ||
+		st1.Label != "canary-rack-2" || st1.DefaultPolicy != "spread" || st1.LastSyncedAt.IsZero() {
+		t.Fatalf("unexpected FleetSyncState after round 1: %+v", st1)
+	}
+	if srv.FleetSchedulable() != "cordoned" || srv.IsNodeSchedulable() {
+		t.Fatalf("expected IsNodeSchedulable=false when cordoned, got schedulable=%q", srv.FleetSchedulable())
+	}
+
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/fleet-node?node=k8s-ctrl-node", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/fleet-node status=%d", rec.Code)
+	}
+	var snap1 FleetNodeSnapshot
+	if err := json.Unmarshal(rec.Body.Bytes(), &snap1); err != nil {
+		t.Fatalf("unmarshal /v1/fleet-node: %v", err)
+	}
+	if snap1.Schedulable != "cordoned" || snap1.Label != "canary-rack-2" || snap1.DefaultPolicy != "spread" {
+		t.Fatalf("expected synced directives in FleetNodeSnapshot, got %+v", snap1)
+	}
+
+	// Round 2: draining directive keeps node unschedulable.
+	if err := srv.PushFleetSyncOnce(context.Background(), hub.URL, "ovgpu_wt_ctrl", "k8s-ctrl-node", hub.Client()); err != nil {
+		t.Fatalf("PushFleetSyncOnce round 2: %v", err)
+	}
+	if srv.FleetSchedulable() != "draining" || srv.IsNodeSchedulable() {
+		t.Fatalf("expected draining node to report IsNodeSchedulable=false, got %+v", srv.FleetSyncState())
+	}
+
+	// Round 3 + concurrent readers under StartFleetSyncLoop to verify race-freedom under -race.
+	loopCtx, loopCancel := context.WithCancel(context.Background())
+	loopDone := srv.StartFleetSyncLoop(loopCtx, 15*time.Millisecond, hub.URL, "ovgpu_wt_ctrl", "k8s-ctrl-node", hub.Client())
+
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 25; i++ {
+				_ = srv.FleetSyncState()
+				_ = srv.IsNodeSchedulable()
+				_ = srv.BuildFleetNodeSnapshot("k8s-ctrl-node")
+				time.Sleep(2 * time.Millisecond)
+			}
+		}()
+	}
+	wg.Wait()
+	loopCancel()
+	<-loopDone
+
+	stFinal := srv.FleetSyncState()
+	if stFinal.Schedulable != "active" || !srv.IsNodeSchedulable() || stFinal.Label != "prod-pool" || stFinal.DefaultPolicy != "hard_cap" {
+		t.Fatalf("expected uncordon back to active after sync loop, got %+v", stFinal)
+	}
+}
+
+func TestWebhookEnforcesFleetCordonAndAutoSlicingPolicy(t *testing.T) {
+	gpus := []PhysicalGPU{
+		{Index: 0, UUID: "GPU-P0", Name: "NVIDIA H100 80GB HBM3", TotalMemoryMB: 81920},
+		{Index: 1, UUID: "GPU-P1", Name: "NVIDIA H100 80GB HBM3", TotalMemoryMB: 81920},
+	}
+	alloc, err := NewAllocator(gpus, Config{SlicesPerGPU: 8, ReserveHeadroomMB: 0})
+	if err != nil {
+		t.Fatalf("NewAllocator: %v", err)
+	}
+	srv := NewServer(alloc)
+	srv.SetLiveGPUStatsProbe(nil)
+
+	var schedulable atomic.Value
+	schedulable.Store("cordoned")
+
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		sched, _ := schedulable.Load().(string)
+		_, _ = w.Write([]byte(`{"ok":true,"fleet_id":"flt_auto_01","nodes_active":1,"schedulable":"` + sched + `","policy":{"default_policy":"spread","default_mem_mb":16384,"default_sm_pct":60,"headroom_mb":2048,"max_slices_per_gpu":4,"enforce_sm_cap":true}}`))
+	}))
+	defer hub.Close()
+
+	if err := srv.PushFleetSyncOnce(context.Background(), hub.URL, "ovgpu_wt_auto", "k8s-auto-node", hub.Client()); err != nil {
+		t.Fatalf("PushFleetSyncOnce cordoned: %v", err)
+	}
+	st := srv.FleetSyncState()
+	if st.Schedulable != "cordoned" || st.DefaultPolicy != "spread" || st.DefaultMemMB != 16384 ||
+		st.DefaultSMPct != 60 || st.HeadroomMB != 2048 || st.MaxSlicesPerGPU != 4 || !st.EnforceSMCap {
+		t.Fatalf("unexpected synced policy state: %+v", st)
+	}
+
+	// 1. Cordoned node rejects normal pods in HandleMutatePod with 409 Conflict.
+	denied := admit(t, srv, "cordon-deny", false, gpuPod(map[string]string{"nvidia.com/vgpu": "1"}, nil))
+	if denied.Allowed || denied.Status == nil || denied.Status.Code != http.StatusConflict || !strings.Contains(denied.Status.Message, "cordoned") {
+		t.Fatalf("expected cordoned node to reject pod with 409, got %+v", denied)
+	}
+
+	// 2. open-vgpu.ai/force-schedule: "true" bypasses cordon gate and applies synced auto-slicing defaults.
+	forcedPod := gpuPod(map[string]string{"nvidia.com/vgpu": "1"}, nil)
+	forcedPod["metadata"].(map[string]any)["annotations"] = map[string]string{"open-vgpu.ai/force-schedule": "true"}
+	forced := admit(t, srv, "cordon-force", false, forcedPod)
+	if !forced.Allowed {
+		t.Fatalf("expected force-schedule pod to bypass cordon, got %+v", forced.Status)
+	}
+	srv.Scheduler().ReleasePod("cordon-force")
+
+	// 3. Uncordon node and verify zero-gpumem pods inherit DefaultMemMB=16384, DefaultSMPct=60, and PolicySpread across 2 GPUs.
+	schedulable.Store("active")
+	if err := srv.PushFleetSyncOnce(context.Background(), hub.URL, "ovgpu_wt_auto", "k8s-auto-node", hub.Client()); err != nil {
+		t.Fatalf("PushFleetSyncOnce active: %v", err)
+	}
+
+	for i := 1; i <= 2; i++ {
+		pod := gpuPod(map[string]string{"nvidia.com/vgpu": "1"}, nil)
+		uid := "auto-pod-" + strconv.Itoa(i)
+		resp := admit(t, srv, uid, false, pod)
+		if !resp.Allowed {
+			t.Fatalf("auto-sliced pod %d refused: %+v", i, resp.Status)
+		}
+		raw, _ := json.Marshal(pod)
+		var doc map[string]any
+		_ = json.Unmarshal(raw, &doc)
+		applyPatch(t, doc, resp.Patch)
+		anns := doc["metadata"].(map[string]any)["annotations"].(map[string]any)
+		if anns["open-vgpu.ai/scheduler-policy"] != "spread" {
+			t.Fatalf("expected synced spread policy annotation, got %v", anns)
+		}
+		envList := doc["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)["env"].([]any)
+		envMap := map[string]any{}
+		for _, item := range envList {
+			m := item.(map[string]any)
+			envMap[m["name"].(string)] = m["value"]
+		}
+		if envMap["VGPU_MEM_LIMIT_MB"] != "16384" || envMap["VGPU_SM_LIMIT"] != "60" || envMap["CUDA_DEVICE_SM_LIMIT"] != "60" {
+			t.Fatalf("expected synced 16384 MiB / 60%% SM env injection, got %v", envMap)
+		}
+	}
+
+	// Spread placed 1 pod (60% SM) on GPU 0 and 1 pod (60% SM) on GPU 1, so a 3rd 60% SM pod cannot fit under EnforceSMCap.
+	gpuSummary, _ := srv.Scheduler().Summary()
+	if gpuSummary[0].ReservedMB != 16384 || gpuSummary[1].ReservedMB != 16384 ||
+		gpuSummary[0].ReservedCores != 60 || gpuSummary[1].ReservedCores != 60 {
+		t.Fatalf("expected spread across both GPUs at 16384 MiB / 60%% SM, got %+v", gpuSummary)
+	}
+	third := admit(t, srv, "auto-pod-3", false, gpuPod(map[string]string{"nvidia.com/vgpu": "1"}, nil))
+	if third.Allowed {
+		t.Fatal("expected 3rd 60% SM pod across 2 GPUs to be rejected by 100% SM cap")
 	}
 }

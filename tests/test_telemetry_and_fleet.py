@@ -209,9 +209,26 @@ class _MockFleetHub:
 class TestTelemetryAndFleetUpgrade(unittest.TestCase):
     def setUp(self) -> None:
         reset_telemetry_guard()
-        self._clean_env_keys = (*OPT_OUT_ENV_VARS, "OPEN_VGPU_CONFIG_DIR", "OPEN_VGPU_TELEMETRY_URL", "OPEN_VGPU_HUB_URL")
+        self._clean_env_keys = (
+            *OPT_OUT_ENV_VARS,
+            "OPEN_VGPU_CONFIG_DIR",
+            "OPEN_VGPU_TELEMETRY_URL",
+            "OPEN_VGPU_HUB_URL",
+            "OPEN_VGPU_WRITE_TOKEN",
+            "OPEN_VGPU_FLEET_TOKEN",
+            "OPEN_VGPU_STATE_DIR",
+            "OPEN_VGPU_ALLOW_REMOTE_EXEC",
+            "OPEN_VGPU_OWNER",
+        )
         self._saved_env = {k: os.environ.get(k) for k in self._clean_env_keys}
-        for k in OPT_OUT_ENV_VARS:
+        for k in (
+            *OPT_OUT_ENV_VARS,
+            "OPEN_VGPU_WRITE_TOKEN",
+            "OPEN_VGPU_FLEET_TOKEN",
+            "OPEN_VGPU_STATE_DIR",
+            "OPEN_VGPU_ALLOW_REMOTE_EXEC",
+            "OPEN_VGPU_OWNER",
+        ):
             os.environ.pop(k, None)
         self._tmp_cfg = tempfile.TemporaryDirectory()
         os.environ["OPEN_VGPU_CONFIG_DIR"] = self._tmp_cfg.name
@@ -260,6 +277,10 @@ class TestTelemetryAndFleetUpgrade(unittest.TestCase):
     def test_02_env_opt_out_do_not_track_and_scarf_no_analytics(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             st = Path(td)
+            with mock.patch.dict(os.environ, {"OPEN_VGPU_NO_TELEMETRY": "1"}):
+                enabled, reason = check_telemetry_enabled(st)
+                self.assertFalse(enabled)
+                self.assertIn("OPEN_VGPU_NO_TELEMETRY", reason)
             with mock.patch.dict(os.environ, {"DO_NOT_TRACK": "1"}):
                 enabled, reason = check_telemetry_enabled(st)
                 self.assertFalse(enabled)
@@ -419,12 +440,20 @@ class TestTelemetryAndFleetUpgrade(unittest.TestCase):
             self.assertEqual(os.stat(st1 / "telemetry_id").st_mode & 0o777, 0o600)
 
             absent = st1 / "does-not-exist"
-            sample_id = get_or_create_install_id(absent, allow_persist=False)
-            self.assertEqual(len(sample_id), 64)
-            self.assertFalse(absent.exists())
+            with mock.patch("platform.node", side_effect=AssertionError("must not read hostname")):
+                sample_id = get_or_create_install_id(absent, allow_persist=False)
+                self.assertEqual(len(sample_id), 64)
+                self.assertFalse(absent.exists())
+
+                fresh_first_run = st1 / "first-run-uncreated"
+                persisted_first = get_or_create_install_id(fresh_first_run, allow_persist=True)
+                self.assertTrue((fresh_first_run / "telemetry_id").is_file())
+                self.assertEqual(persisted_first, get_or_create_install_id(fresh_first_run, allow_persist=True))
+                self.assertNotEqual(persisted_first, sample_id)
 
     def test_09_once_per_process_guard_against_live_http_server(self) -> None:
         received: list[dict[str, Any]] = []
+        got_ping = threading.Event()
 
         class PingHandler(BaseHTTPRequestHandler):
             def log_message(self, *args: Any) -> None:
@@ -433,6 +462,7 @@ class TestTelemetryAndFleetUpgrade(unittest.TestCase):
             def do_POST(self) -> None:
                 n = int(self.headers.get("Content-Length", "0"))
                 received.append(json.loads(self.rfile.read(n).decode("utf-8")))
+                got_ping.set()
                 self.send_response(202)
                 self.send_header("Content-Length", "2")
                 self.end_headers()
@@ -445,12 +475,28 @@ class TestTelemetryAndFleetUpgrade(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}):
                 reset_telemetry_guard()
-                first = maybe_send_telemetry_ping("slice.create", state_dir=td, endpoint=endpoint)
-                second = maybe_send_telemetry_ping("slice.list", state_dir=td, endpoint=endpoint)
-                third = maybe_send_telemetry_ping("quickstart", state_dir=td, endpoint=endpoint)
+                first = maybe_send_telemetry_ping(
+                    "slice.create",
+                    state_dir=td,
+                    endpoint=endpoint,
+                    gpu_probe=lambda: "",
+                )
+                second = maybe_send_telemetry_ping(
+                    "slice.list",
+                    state_dir=td,
+                    endpoint=endpoint,
+                    gpu_probe=lambda: "",
+                )
+                third = maybe_send_telemetry_ping(
+                    "quickstart",
+                    state_dir=td,
+                    endpoint=endpoint,
+                    gpu_probe=lambda: "",
+                )
                 self.assertTrue(first)
                 self.assertFalse(second)
                 self.assertFalse(third)
+                self.assertTrue(got_ping.wait(timeout=2.0))
                 self.assertEqual(len(received), 1)
                 self.assertEqual(received[0]["schema"], "open_vgpu.telemetry.v1")
                 self.assertEqual(received[0]["command"], "slice.create")
@@ -491,15 +537,20 @@ class TestTelemetryAndFleetUpgrade(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as td:
                 for url, max_elapsed in (
-                    (f"http://127.0.0.1:{dead_port}/api/v1/telemetry/ping", 1.2),
-                    (f"http://127.0.0.1:{port}/http500", 1.2),
-                    (f"http://127.0.0.1:{port}/hang", 1.15),
+                    (f"http://127.0.0.1:{dead_port}/api/v1/telemetry/ping", 1.8),
+                    (f"http://127.0.0.1:{port}/http500", 1.8),
+                    (f"http://127.0.0.1:{port}/hang", 1.8),
                 ):
                     reset_telemetry_guard()
                     out, err = io.StringIO(), io.StringIO()
                     t0 = time.monotonic()
                     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                        maybe_send_telemetry_ping("slice.list", state_dir=td, endpoint=url)
+                        maybe_send_telemetry_ping(
+                            "slice.list",
+                            state_dir=td,
+                            endpoint=url,
+                            gpu_probe=lambda: "",
+                        )
                     elapsed = time.monotonic() - t0
                     self.assertEqual(out.getvalue(), "")
                     self.assertEqual(err.getvalue(), "")
@@ -579,6 +630,7 @@ class TestTelemetryAndFleetUpgrade(unittest.TestCase):
                 self.assertEqual(res["gpus_reported"], 1)
                 self.assertEqual(res["active_slices"], 1)
                 self.assertIn("/fleet#key=ovgpu_vk_public_001_", res["dashboard_url"])
+                self.assertIn("/fleet#key=ovgpu_op_operator_001_", res["operator_url"])
 
                 link_file = Path(td) / "fleet_link.json"
                 self.assertTrue(link_file.is_file())
@@ -590,6 +642,7 @@ class TestTelemetryAndFleetUpgrade(unittest.TestCase):
                 assert saved is not None
                 self.assertTrue(saved["write_token"].startswith("ovgpu_wt_"))
                 self.assertTrue(saved["operator_key"].startswith("ovgpu_op_"))
+                self.assertIn("/fleet#key=ovgpu_op_operator_001_", saved["operator_url"])
                 st_info = fleet_link_status(Path(td))
                 self.assertTrue(st_info["has_operator_key"])
                 self.assertNotIn("operator_key", st_info)

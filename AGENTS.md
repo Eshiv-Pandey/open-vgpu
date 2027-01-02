@@ -11,7 +11,8 @@
 ## Ecosystem Positioning & Open Roadmap
 - **`open-vgpu` vs `Project-HAMi`:** ~600 LOC zero-header C11 (`+0.08%` launch, `32x` faster `cuGetProcAddress`), exact slice `cuMemGetInfo` preventing `vLLM`/`SGLang` startup OOMs, drop-in `CUDA_DEVICE_MEMORY_LIMIT_0..15` + `CUDA_DEVICE_SM_LIMIT` parity, and Ubuntu 20.04 `glibc 2.31+` K8s portability.
 - **`open-vgpu` vs `NVIDIA Time-Slicing & MPS` / `MIG + DRA`:** Independent CUDA contexts with hard per-slice VRAM + SM duty-cycle fences (no uncapped time-slicing OOMs or shared-context MPS blast radius), working across non-MIG GPUs (RTX 4090, L40S, A10) as well as MIG (`open-vgpu mig`) and K8s 1.32+ DRA (`gpu.open-vgpu.ai`).
-- **Composing with `KAI Scheduler` & `SkyPilot`:** Keep `KAI`, `Kueue`, or `Volcano` for cluster-level fair-share queues while `open-vgpu` enforces node-level VRAM + SM caps, and use `open-vgpu run -g 0 -m 12g -- ...` inside `SkyPilot` tasks to pack `4x–8x` concurrent workloads per cloud GPU VM.
+- **Composing with `KAI Scheduler` & `SkyPilot`:** Keep `KAI`, `Kueue`, or `Volcano` for cluster-level fair-share queues while `open-vgpu` enforces node-level VRAM + SM caps, and use `open-vgpu run -g 0 -m 12g -- ...` (or zero-flag `open-vgpu run -- ...` with synced fleet auto-slicing policies) inside `SkyPilot` tasks to pack `4x–8x` concurrent workloads per cloud GPU VM.
+- **Deep Technical Proofs & Security Specs:** Read [`docs/why-open-vgpu.md`](docs/why-open-vgpu.md) for the full 24-door CUDA/NVML interposition breakdown, fleet auto-slicing policy engine, RFC 8439 ChaCha20-Poly1305 vault, CVE audit coverage, and silicon benchmark tables.
 - **Public Roadmap & 4 Contributor Tracks:** Direct contributors to [`ROADMAP.md`](ROADMAP.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## Seamless Stack Migration & Security Playbooks (`docs/migrate/`)
@@ -31,6 +32,10 @@ When migrating an existing cluster, repository, or container stack to `open-vgpu
   2. **Combined multi-model peak VRAM > 100% of physical GPU:** CUDA VMM memory ballooning (`135.6%` verified on H100, `0 OOMs`, `~26 ms` per 2 GiB).
   3. **Multi-tenant / cross-org isolation:** 4-layer zero-lateral-movement security (systemd eBPF `IPAddressDeny`, netns `nftables`, fail-closed `runsc`/microVM boundaries, verified HBM zeroization).
   4. **Idle GPU monetization or cloud burst:** Free with a Nodus account + idle-capacity sharing, or available under an offline commercial license (`enterprise@nodus-compute.ai`) for large/regulated fleets.
+
+## Web & Console UI Design System (`web/vgpu-site/`)
+- All `vgpu.nodus-compute.ai` routes (`/`, `/fleet`, `/guides`, `/telemetry`) follow the canonical `nodus-compute.ai` (`nodus-compute-hub`) light-first design system (`color-scheme: light`, `--white: #fbfafa`, `--wash: #fcfbfd`, `--ink: #211c29`, `--purple: #654a7d`, `--lav: #b9a0cf`, `--tint: #e8dbf0`, `--pick: #eae4f6`, `--line: #dfdae2`, `--quiet: #625b69`, `Instrument` display/UI font + `JetBrains Mono Variable`, sharp `0px` rectilinear corners, and `#25202e` marketing/guides footer).
+- Keep copy sparse and scannable with zero marketing walls of text, 2-to-6-word comparison cells, collapsed `<details>` disclosures for secondary commands/YAML, and clean operator-first tables on `/fleet`.
 
 ## Verification Commands
 - Python suite: `PYTHONPATH=src python3 -m unittest discover -s tests -v`
